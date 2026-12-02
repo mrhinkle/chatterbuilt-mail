@@ -22,7 +22,7 @@ fails=0; broken=0; ran=0; failed=""; KNOWN=" "
 # Every suite needs the browser. Say so once, instead of forty crashes.
 (cd "$S" && node -e 'require("playwright").chromium.launch().then((b) => b.close()).catch((e) => { console.log(String(e.message).split("\n")[0]); process.exit(1); })') || { echo "Playwright could not start Chromium. Run: (cd tests/page && npm ci && npx playwright install chromium)"; exit 1; }
 cd "$R"
-for c in mark_native:mark demo:demo cc:cc composio:composio gx:gx all:all hosted:hosted setup:setup setup-composio:setup-composio setup-native:setup-native setup-bare:setup-bare setup-xss:setup-xss; do python3 scripts/build.py "$T" "$S/configs/${c%%:*}.config.js" "$O/${c##*:}.html" >/dev/null || { echo "BUILD FAIL $c"; broken=$((broken+1)); }; done
+for c in mark_native:mark demo:demo cc:cc composio:composio gx:gx all:all hosted:hosted setup:setup setup-composio:setup-composio setup-native:setup-native setup-bare:setup-bare setup-xss:setup-xss whom:whom; do python3 scripts/build.py "$T" "$S/configs/${c%%:*}.config.js" "$O/${c##*:}.html" >/dev/null || { echo "BUILD FAIL $c"; broken=$((broken+1)); }; done
 python3 scripts/build.py "$T" examples/config.full.example.js "$O/example.html" >/dev/null || { echo "BUILD FAIL example"; broken=$((broken+1)); }
 cd "$O"
 ONLY=" $* "
@@ -74,6 +74,7 @@ run bar $S/harness_bar.js $O/demo.html $O/o_bar 1500x760 840x760 390x844
 run cache $S/harness_cache.js $O/demo.html $O/gx.html $O/o_cache
 run dcache $S/harness_dcache.js $O/demo.html $O/all.html $O/o_dcache
 run dfrom $S/harness_dfrom.js $O/all.html $O/demo.html $O/o_dfrom
+run whom $S/harness_whom.js $O/whom.html $O/o_whom
 run hosted $S/harness_hosted.js $O/hosted.html $O/o_hstd
 run setup $S/harness_setup.js $O/setup.html $O/setup-composio.html $O/setup-native.html $O/setup-bare.html $O/setup-xss.html $O/o_setup
 run app $S/harness_app.js $O/o_app

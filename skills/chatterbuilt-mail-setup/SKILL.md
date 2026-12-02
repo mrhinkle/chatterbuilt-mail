@@ -112,6 +112,7 @@ These make it a hub rather than a client. Details and placeholders are in `docs/
 4. Make one read-only call per source with a real address from the user's recent mail, to confirm the shape and that results are relevant. Report each source's result size, so they can see what it costs per thread. Note any source that returns noise and tighten it (a `data_source_url`, a smaller page size, a lower `maxChars`) or drop it.
 5. Never put a tool that creates, updates, sends or deletes in `context`.
 6. Keep it to about eight sources.
+7. If a tool takes a size limit (a WHOM.md `whom` tool takes `max_chars`), pass `"{{maxChars}}"` for it. A source that returns a WHOM.md record (front matter with `whom:`) is read as a record. See `docs/connectors.md`.
 
 **Route.** Where a thread goes after the inbox. Task, contact, snooze and remind-me are built in.
 
