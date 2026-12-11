@@ -66,7 +66,14 @@ const NOT_CONFIRMED = "Mail saved the draft but couldn't confirm which one it is
  * Gmail's Important and Starred (a flag here), and the Outbox.
  */
 const HIDDEN = /^(notes(\/|$)|\[(gmail|google mail)\]$|\[(gmail|google mail)\]\/(important|starred)$|outbox$)/i;
-const ARCHIVE_NAMES = ["archive", "archives", "all mail"];
+const ARCHIVE_NAMES = ["archive", "archives"];
+/** A Gmail account in Mail: its `[Gmail]` (or `[Google Mail]`) container, or a Gmail address. */
+const GMAIL_CONTAINER = /^\[(gmail|google mail)\](\/|$)/i;
+const GMAIL_ADDRESS = /@(gmail|googlemail)\.com$/i;
+/** All Mail as Gmail names it over IMAP in the account's language. A name not listed leaves archiving off. */
+const ALL_MAIL_NAMES = new Set(["all mail", "alle nachrichten", "tous les messages", "todos", "tutti i messaggi", "todos os e-mails", "alle berichten"]);
+const GMAIL_NO_ALL_MAIL =
+  "Mail doesn't show this Gmail account's All Mail folder under a name the bridge knows, and archiving any other way would put the message in Gmail's Trash. Turn on \"Show in IMAP\" for All Mail in Gmail's settings, or archive it in Mail.";
 
 export interface AppleMailAccount {
   id: string;
@@ -635,6 +642,22 @@ export class AppleMailProvider implements MailProvider {
       if (box) removeBoxes.push(box);
     }
     const trash = addBoxes.find((box) => box.role === "TRASH");
+    const byMessage = new Map<string, Copy[]>();
+    for (const copy of copies) {
+      const list = byMessage.get(copy.message.id) ?? [];
+      list.push(copy);
+      byMessage.set(copy.message.id, list);
+    }
+    // On Gmail every removed copy goes to All Mail. Without one, refuse before changing anything.
+    if (layout.gmailStyle && !trash && removeBoxes.length > 0 && !layout.boxes.some((box) => box.role === "ARCHIVE")) {
+      const needsAllMail = [...byMessage.values()].some((group) => {
+        if (group.every((copy) => copy.box.role === "SENT" || copy.box.role === "DRAFT")) return false;
+        const removed = group.filter((copy) => removeBoxes.some((box) => box.path === copy.box.path));
+        const targets = addBoxes.filter((box) => !group.some((copy) => copy.box.path === box.path));
+        return removed.some((copy, index) => index > 0 || targets.length === 0);
+      });
+      if (needsAllMail) throw new ToolError("tool_error", GMAIL_NO_ALL_MAIL);
+    }
 
     if (read !== undefined || flagged !== undefined) {
       for (const [path, ids] of this.groupIds(copies)) {
@@ -643,12 +666,6 @@ export class AppleMailProvider implements MailProvider {
     }
     if (addBoxes.length === 0 && removeBoxes.length === 0) return;
 
-    const byMessage = new Map<string, Copy[]>();
-    for (const copy of copies) {
-      const list = byMessage.get(copy.message.id) ?? [];
-      list.push(copy);
-      byMessage.set(copy.message.id, list);
-    }
     for (const group of byMessage.values()) {
       if (trash) {
         for (const copy of group) if (copy.box.role !== "TRASH") await this.runner.trash(account.uuid, copy.box.path, [copy.id]);
@@ -829,20 +846,22 @@ export class AppleMailProvider implements MailProvider {
     const boxes: Box[] = rows
       .filter((row) => row.role !== null || !HIDDEN.test(row.path))
       .map((row) => ({ path: row.path, display: row.role === "INBOX" ? "INBOX" : row.path, role: row.role, count: row.count }));
-    let gmailStyle = false;
-    // Gmail through Mail has `[Gmail]/All Mail`. That is its archive even when the user also has a label called Archive,
-    // because on Gmail deleting a copy trashes the whole message, so the archive must be All Mail.
-    const allMail = boxes.find((box) => !box.role && /^\[(gmail|google mail)\]\/all mail$/i.test(box.path));
-    if (allMail && !boxes.some((box) => box.role === "ARCHIVE")) {
-      allMail.role = "ARCHIVE";
-      gmailStyle = true;
-    }
-    if (!boxes.some((box) => box.role === "ARCHIVE")) {
+    const leaf = (box: Box) => (box.path.split("/").pop() ?? "").toLowerCase();
+    // Gmail through Mail: deleting a copy trashes the whole message, so the only archive is All Mail, even when the
+    // user also has a label called Archive. Without a known All Mail, nothing on this account counts as Archive.
+    const gmailStyle =
+      rows.some((row) => GMAIL_CONTAINER.test(row.path)) ||
+      account.emails.some((email) => GMAIL_ADDRESS.test(email)) ||
+      boxes.some((box) => !box.role && leaf(box) === "all mail");
+    if (gmailStyle) {
+      const named = boxes.filter((box) => !box.role && ALL_MAIL_NAMES.has(leaf(box)));
+      const allMail = named.find((box) => GMAIL_CONTAINER.test(box.path)) ?? named[0];
+      if (allMail) allMail.role = "ARCHIVE";
+    } else {
       for (const name of ARCHIVE_NAMES) {
-        const hit = boxes.find((box) => !box.role && (box.path.split("/").pop() ?? "").toLowerCase() === name);
+        const hit = boxes.find((box) => !box.role && leaf(box) === name);
         if (hit) {
           hit.role = "ARCHIVE";
-          gmailStyle = name === "all mail";
           break;
         }
       }
@@ -1031,9 +1050,11 @@ export class AppleMailProvider implements MailProvider {
       const dates = found.map((item) => Date.parse(item.date ?? "")).filter((value) => !Number.isNaN(value));
       if (dates.length > 0) since = new Date(Math.min(...dates) - THREAD_SKEW_MS).toISOString();
       if (!subject && refs.length > 0) {
-        const peeks = await this.peekMany(account, refs.slice(0, 1), 0);
-        const peek = [...peeks.values()][0];
-        if (peek) subject = headerValues(peek.headers, "subject")[0] ?? "";
+        // Mail searches its decoded subjects, so decode the header (RFC 2047) the way a listed row is.
+        const first = refs[0] as { path: string; id: number };
+        const peek = (await this.peekMany(account, [first], 0)).get(key(first.path, first.id));
+        const box = boxes.find((item) => item.path === first.path);
+        if (peek && box) subject = (await this.summarize(account, box, peek)).message.subject;
       }
     }
     const base = baseSubject(subject);
@@ -1258,6 +1279,7 @@ export class AppleMailProvider implements MailProvider {
     if ((roles as string[]).includes(labelId)) {
       const hit = layout.boxes.find((box) => box.role === labelId);
       if (hit) return hit;
+      if (labelId === "ARCHIVE" && layout.gmailStyle) throw new ToolError("tool_error", GMAIL_NO_ALL_MAIL);
       if (labelId === "ARCHIVE" && create) {
         await this.runner.createMailbox(account.uuid, "Archive");
         this.layouts.delete(account.id);

@@ -891,6 +891,59 @@ describe("Apple Mail provider: fourth review", () => {
   });
 });
 
+describe("Apple Mail provider: fifth review", () => {
+  const gmailWorld = (boxes: FakeAccount["boxes"]) => {
+    const uuid = "84439D71-0000-4000-8000-000000000001";
+    const app = new FakeMailApp([{ uuid, name: "All Things AI", emails: ["mark@workspace.example"], enabled: true, boxes }]);
+    const provider = new AppleMailProvider({ runner: app, now: () => NOW });
+    const acct = appleMailAccountId(uuid);
+    return { app, provider, acct, thread: imapThreadId(acct, "", "", "<w1@weekly.example>", "") };
+  };
+
+  it("archives to a German-named All Mail and never trashes, even after moving back to the inbox", async () => {
+    const { app, provider, acct, thread } = gmailWorld([
+      { path: "INBOX", role: "INBOX", messages: [] },
+      { path: "Archive", role: null, messages: [] },
+      { path: "[Gmail]/Alle Nachrichten", role: null, messages: [] },
+      { path: "[Gmail]/Papierkorb", role: "TRASH", messages: [] },
+    ]);
+    app.add("All Things AI", "INBOX", WEEKLY);
+    app.add("All Things AI", "[Gmail]/Alle Nachrichten", WEEKLY);
+    await provider.refreshAccounts();
+    await provider.unlabelThread(acct, thread, ["INBOX"]);
+    await provider.labelThread(acct, thread, ["INBOX"]);
+    await provider.unlabelThread(acct, thread, ["INBOX"]);
+    expect(app.calls.some((call) => call.op === "trash")).toBe(false);
+    expect(app.box("All Things AI", "[Gmail]/Papierkorb").messages).toHaveLength(0);
+    expect(app.box("All Things AI", "Archive").messages).toHaveLength(0);
+    expect(app.calls.filter((call) => call.op === "move").map((call) => call.args.dest)).toEqual(["[Gmail]/Alle Nachrichten", "[Gmail]/Alle Nachrichten"]);
+  });
+
+  it("refuses to archive on Gmail when Mail doesn't show All Mail, and changes nothing", async () => {
+    const { app, provider, acct, thread } = gmailWorld([
+      { path: "INBOX", role: "INBOX", messages: [] },
+      { path: "Archive", role: null, messages: [] },
+      { path: "[Gmail]/Sent Mail", role: "SENT", messages: [] },
+      { path: "[Gmail]/Trash", role: "TRASH", messages: [] },
+    ]);
+    app.add("All Things AI", "INBOX", WEEKLY, { read: false });
+    await provider.refreshAccounts();
+    await expect(provider.modifyThread(acct, thread, [], ["INBOX", "UNREAD"])).rejects.toThrow("All Mail");
+    expect(app.calls.some((call) => ["trash", "move", "copy", "flags", "mkdir"].includes(call.op))).toBe(false);
+    expect(app.box("All Things AI", "INBOX").messages).toHaveLength(1);
+    expect((await provider.listLabels(acct)).some((label) => label.name === "Archive")).toBe(true);
+  });
+
+  it("finds every reply of a thread with an encoded subject when nothing was listed first", async () => {
+    const { app, provider } = await ready();
+    const word = `=?UTF-8?B?${Buffer.from("Café plans", "utf8").toString("base64")}?=`;
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: word, Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<cafe1@x.example>" }, "Lunch?"));
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: `Re: ${word}`, Date: "Fri, 04 Dec 2026 11:00:00 +0000", "Message-ID": "<cafe2@x.example>", "In-Reply-To": "<cafe1@x.example>", References: "<cafe1@x.example>" }, "Noon works."));
+    const thread = await provider.getThread(ACCT, scopedId(ACCT, imapThreadId(ACCT, "", "", "<cafe1@x.example>", "")));
+    expect(thread?.messages.map((m) => m.subject)).toEqual(["Café plans", "Re: Café plans"]);
+  });
+});
+
 describe("Apple Mail bridge: accounts change", () => {
   it("drops an account that was disabled in Mail", async () => {
     const { app } = world();

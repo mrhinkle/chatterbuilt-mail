@@ -44,6 +44,18 @@ function split(raw: string): { headers: string; body: string } {
   return { headers: raw.slice(0, match.index), body: raw.slice(match.index + match[0].length) };
 }
 
+/** Mail shows subjects decoded, so the fake decodes RFC 2047 words too (B and Q, any charset TextDecoder knows). */
+function decodeWords(value: string): string {
+  return value
+    .replace(/(=\?[^?]+\?[bq]\?[^?]*\?=)\s+(?==\?)/gi, "$1")
+    .replace(/=\?([^?]+)\?([bq])\?([^?]*)\?=/gi, (_all, charset: string, kind: string, text: string) => {
+      const bytes = kind.toLowerCase() === "b"
+        ? Buffer.from(text, "base64")
+        : Buffer.from(text.replace(/_/g, " ").replace(/=([0-9a-f]{2})/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16))), "latin1");
+      return new TextDecoder(charset).decode(bytes);
+    });
+}
+
 function header(raw: string, name: string): string {
   const { headers } = split(raw);
   const unfolded = headers.replace(/\r?\n[ \t]+/g, " ");
@@ -124,7 +136,7 @@ export class FakeMailApp implements MailAppRunner {
       const row: MailAppScan = { path, ids: list.map((m) => m.id), date: list.map((m) => m.date) };
       if (fields.includes("read")) row.read = list.map((m) => m.read);
       if (fields.includes("flagged")) row.flagged = list.map((m) => m.flagged);
-      if (fields.includes("subject")) row.subject = list.map((m) => header(m.raw, "subject"));
+      if (fields.includes("subject")) row.subject = list.map((m) => decodeWords(header(m.raw, "subject")));
       if (fields.includes("sender")) row.sender = list.map((m) => header(m.raw, "from"));
       out.push(row);
     }
@@ -177,7 +189,7 @@ export class FakeMailApp implements MailAppRunner {
       const box = this.account(account).boxes.find((item) => item.path === path);
       if (!box) continue;
       this.sorted(box)
-        .filter((m) => header(m.raw, "subject").toLowerCase().includes(subject.toLowerCase()) && (!since || m.date > since))
+        .filter((m) => decodeWords(header(m.raw, "subject")).toLowerCase().includes(subject.toLowerCase()) && (!since || m.date > since))
         .slice(0, limit)
         .forEach((m) => out.push({ path, id: m.id }));
     }
