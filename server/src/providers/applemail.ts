@@ -638,8 +638,11 @@ export class AppleMailProvider implements MailProvider {
     // Folders to add are looked up first and created only once the change is known to be allowed.
     const addBoxes: Box[] = [];
     const toCreate: string[] = [];
+    // A name that is one of Mail's own mailboxes (a label "Deleted Messages" is Trash) counts as that mailbox, so
+    // trashing is decided before anything is created.
+    const named = (id: string) => layout.boxes.find((box) => box.role && box.display === id) ?? null;
     for (const id of plain(add)) {
-      const box = await this.boxForLabel(account, id, false).catch(() => null);
+      const box = await this.boxForLabel(account, id, false).catch(() => named(id));
       if (box) addBoxes.push(box);
       else toCreate.push(id);
     }

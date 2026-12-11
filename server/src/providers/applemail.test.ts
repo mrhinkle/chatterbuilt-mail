@@ -1038,6 +1038,14 @@ describe("Apple Mail provider: sixth review", () => {
     expect(thread?.messages.map((m) => m.subject)).toEqual(["Project", "Projector sale"]);
   });
 
+  it("trashes a thread when the label added is Mail's Trash by its folder name", async () => {
+    const { app, provider } = await ready();
+    await provider.labelThread(ACCT, THREAD, ["Deleted Messages"]);
+    expect(app.calls.some((call) => call.op === "copy")).toBe(false);
+    expect(app.box("iCloud", "INBOX").messages.some((m) => /Sponsorship/.test(m.raw))).toBe(false);
+    expect(app.box("iCloud", "Deleted Messages").messages.filter((m) => /Sponsorship/.test(m.raw)).length).toBeGreaterThanOrEqual(2);
+  });
+
   it("keeps a reply whose subject grew, when nothing was listed first", async () => {
     const { app, provider } = await ready();
     app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Project", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<p1@x.example>" }, "Plan attached."));
