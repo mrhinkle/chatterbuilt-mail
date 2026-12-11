@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ToolError } from "../errors.js";
 
@@ -53,6 +53,8 @@ export interface MailAppPeek {
 export interface MailAppFound {
   path: string;
   id: number;
+  /** Date received, ISO. Set by the Message-ID lookup, so a thread knows how far back to look. */
+  date?: string;
 }
 
 /** Message ids grouped by mailbox, so one osascript run can read across folders. */
@@ -63,6 +65,7 @@ export interface MailAppRefs {
 
 export interface ComposeInput {
   mode: "send" | "draft";
+  /** Mail's account UUID, like every other runner call. */
   account: string;
   from: string;
   subject: string;
@@ -75,6 +78,7 @@ export interface ComposeInput {
 /** `send`: Mail accepted it. `draft`: the new Drafts id, or null when Mail saved it but the id could not be confirmed. */
 export type ComposeResult = { sent: true } | { draftId: number | null; ambiguous: boolean };
 
+/** `account` is always Mail's account UUID, so a renamed account keeps working and two names never get mixed up. */
 export interface MailAppRunner {
   accounts(): Promise<MailAppAccount[]>;
   mailboxes(account: string): Promise<MailAppBox[]>;
@@ -84,8 +88,8 @@ export interface MailAppRunner {
   source(account: string, refs: MailAppRefs[]): Promise<Array<{ path: string; id: number; source: string | null }>>;
   /** Messages whose Message-ID is one of `mids` (normalized, lowercase), in these mailboxes. */
   findByMessageId(account: string, paths: string[], mids: string[]): Promise<MailAppFound[]>;
-  /** Newest first, at most `limit` per mailbox. */
-  findBySubject(account: string, paths: string[], subject: string, limit: number): Promise<MailAppFound[]>;
+  /** Newest first, at most `limit` per mailbox. With `since` (ISO), only messages received after it. */
+  findBySubject(account: string, paths: string[], subject: string, limit: number, since?: string): Promise<MailAppFound[]>;
   setFlags(account: string, path: string, ids: number[], flags: { read?: boolean; flagged?: boolean }): Promise<void>;
   move(account: string, path: string, ids: number[], dest: string): Promise<void>;
   copy(account: string, path: string, ids: number[], dest: string): Promise<void>;
@@ -105,8 +109,8 @@ function run(argv) {
   try { return JSON.stringify({ ok: dispatch(Mail, a) }); }
   catch (e) { return JSON.stringify({ error: String(e && e.message || e), number: e && e.errorNumber || 0 }); }
 }
-function account(Mail, name) {
-  const found = Mail.accounts().find((x) => x.name() === name);
+function account(Mail, uuid) {
+  const found = Mail.accounts().find((x) => x.id() === uuid);
   if (!found) throw Object.assign(new Error("no such account"), { errorNumber: -404 });
   return found;
 }
@@ -134,21 +138,35 @@ function box(acct, path) {
 }
 function only(mb, ids) { return ids.length === 1 ? mb.messages.whose({ id: ids[0] }) : mb.messages.whose({ _or: ids.map((id) => ({ id: id })) }); }
 function iso(d) { try { return d ? new Date(d).toISOString() : ""; } catch (e) { return ""; } }
-function roles(Mail, acctName) {
+function roles(Mail, uuid) {
   const out = {};
   const pairs = [["INBOX", "inbox"], ["SENT", "sentMailbox"], ["DRAFT", "draftsMailbox"], ["SPAM", "junkMailbox"], ["TRASH", "trashMailbox"]];
   for (const pair of pairs) {
     try {
       for (const mb of Mail[pair[1]]().mailboxes()) {
         let owner = "";
-        try { owner = mb.account().name(); } catch (e) { owner = ""; }
-        if (owner === acctName) out[pathOf(mb)] = pair[0];
+        try { owner = mb.account().id(); } catch (e) { owner = ""; }
+        if (owner === uuid) out[pathOf(mb)] = pair[0];
       }
     } catch (e) { /* a missing special mailbox leaves the role to the name rules */ }
   }
   return out;
 }
 function byIds(mb, ids) { return ids.map((id) => ({ id: id, m: mb.messages.byId(id) })); }
+function same(a, b) { if (a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; }
+// Each property is its own read of the same filter. If the mailbox changed in between, the arrays can be out of step,
+// so the ids are read again at the end, and a mismatch falls back to one message at a time.
+function pairs(mb, ids, read) {
+  const spec = only(mb, ids);
+  const first = spec.id();
+  const cols = read(spec);
+  if (same(first, spec.id())) return first.map((id, i) => ({ id: id, at: i, cols: cols }));
+  const out = [];
+  for (const id of ids) {
+    try { const one = mb.messages.whose({ id: id }); const got = one.id(); if (got.length === 1) out.push({ id: id, at: 0, cols: read(one) }); } catch (e) { /* gone */ }
+  }
+  return out;
+}
 function dispatch(Mail, a) {
   if (a.op === "accounts") {
     return Mail.accounts().map((x) => ({ uuid: x.id(), name: x.name(), enabled: x.enabled(), emails: x.emailAddresses(), fullName: x.fullName() || "" }));
@@ -181,15 +199,15 @@ function dispatch(Mail, a) {
     const all = [];
     for (const ref of a.refs) {
       if (ref.ids.length === 0) continue;
-      let spec;
-      try { spec = only(box(acct, ref.path), ref.ids); } catch (e) { continue; }
-      const ids = spec.id(), headers = spec.allHeaders(), read = spec.readStatus(), flagged = spec.flaggedStatus(), dates = spec.dateReceived();
-      const previews = a.preview > 0 ? spec.content() : null;
-      ids.forEach((id, i) => {
-        const row = { path: ref.path, id: id, headers: headers[i] || "", read: !!read[i], flagged: !!flagged[i], date: iso(dates[i]) };
-        if (previews) row.preview = String(previews[i] || "").slice(0, a.preview);
+      let mb;
+      try { mb = box(acct, ref.path); } catch (e) { continue; }
+      const got = pairs(mb, ref.ids, (spec) => ({ headers: spec.allHeaders(), read: spec.readStatus(), flagged: spec.flaggedStatus(), dates: spec.dateReceived(), previews: a.preview > 0 ? spec.content() : null }));
+      for (const p of got) {
+        const c = p.cols, i = p.at;
+        const row = { path: ref.path, id: p.id, headers: c.headers[i] || "", read: !!c.read[i], flagged: !!c.flagged[i], date: iso(c.dates[i]) };
+        if (c.previews) row.preview = String(c.previews[i] || "").slice(0, a.preview);
         all.push(row);
-      });
+      }
     }
     return all;
   }
@@ -197,10 +215,9 @@ function dispatch(Mail, a) {
     const all = [];
     for (const ref of a.refs) {
       if (ref.ids.length === 0) continue;
-      let spec;
-      try { spec = only(box(acct, ref.path), ref.ids); } catch (e) { continue; }
-      const ids = spec.id(), sources = spec.source();
-      ids.forEach((id, i) => all.push({ path: ref.path, id: id, source: sources[i] || null }));
+      let mb;
+      try { mb = box(acct, ref.path); } catch (e) { continue; }
+      for (const p of pairs(mb, ref.ids, (spec) => spec.source())) all.push({ path: ref.path, id: p.id, source: p.cols[p.at] || null });
     }
     return all;
   }
@@ -212,7 +229,7 @@ function dispatch(Mail, a) {
         let refs = [];
         try { refs = mb.messages.whose({ messageId: { _contains: mid } })(); } catch (e) { refs = []; }
         for (const m of refs) {
-          try { if (String(m.messageId() || "").replace(/^<|>$/g, "").toLowerCase() === mid) out.push({ path: path, id: m.id() }); } catch (e) { /* gone between calls */ }
+          try { if (String(m.messageId() || "").replace(/^<|>$/g, "").toLowerCase() === mid) out.push({ path: path, id: m.id(), date: iso(m.dateReceived()) }); } catch (e) { /* gone between calls */ }
         }
       }
     }
@@ -223,7 +240,8 @@ function dispatch(Mail, a) {
     for (const path of a.paths) {
       let mb; try { mb = box(acct, path); } catch (e) { continue; }
       let ids = [];
-      try { ids = mb.messages.whose({ subject: { _contains: a.subject } }).id(); } catch (e) { ids = []; }
+      const want = a.since ? { _and: [{ subject: { _contains: a.subject } }, { dateReceived: { _greaterThan: new Date(a.since) } }] } : { subject: { _contains: a.subject } };
+      try { ids = mb.messages.whose(want).id(); } catch (e) { ids = []; }
       ids.slice(0, a.limit).forEach((id) => out.push({ path: path, id: id }));
     }
     return out;
@@ -272,11 +290,13 @@ function dispatch(Mail, a) {
 
 /**
  * AppleScript, because Mail's `make new outgoing message` is the path known to work without opening a window.
- * Values come in as argv, never pasted into the script text. Recipients are one per line: address, tab, name.
+ * Values come in as argv, never pasted into the script text, and the body comes in a private file, because a long
+ * body or quote can pass macOS's argument size limit. Recipients are one per line: address, tab, name.
+ * In draft mode it reads Drafts before saving, and stops if it can't, because it couldn't tell which draft it made.
  * A draft's id is the one new Drafts id with this subject; Gmail sync copies that share a Message-ID count once.
  * Mail's `reply` command always opens a window and its body can't be set by script, so replies use this too.
  */
-export const COMPOSE_SOURCE = `
+export const COMPOSE_SOURCE = String.raw`
 on splitLines(t)
   if t is "" then return {}
   set oldDelims to AppleScript's text item delimiters
@@ -297,15 +317,20 @@ end splitTab
 
 on run argv
   set theMode to item 1 of argv
-  set acctName to item 2 of argv
+  set acctID to item 2 of argv
   set fromAddr to item 3 of argv
   set theSubject to item 4 of argv
-  set theBody to item 5 of argv
+  set bodyPath to item 5 of argv
+  try
+    set theBody to read (POSIX file bodyPath) as «class utf8»
+  on error number -39
+    set theBody to ""
+  end try
   set toList to my splitLines(item 6 of argv)
   set ccList to my splitLines(item 7 of argv)
   set bccList to my splitLines(item 8 of argv)
   tell application "Mail"
-    set targetAccount to account acctName
+    set targetAccount to first account whose id is acctID
     set priorIDs to {}
     set snapshotOK to false
     if theMode is "draft" then
@@ -313,6 +338,7 @@ on run argv
         set priorIDs to id of every message of drafts mailbox
         set snapshotOK to true
       end try
+      if not snapshotOK then return "error:drafts"
     end if
     set newMessage to make new outgoing message with properties {subject:theSubject, content:theBody, visible:false}
     if fromAddr is not "" then
@@ -340,7 +366,6 @@ on run argv
       return "error:Mail did not accept the message"
     end if
     save newMessage
-    if not snapshotOK then return "draft:"
     repeat 40 times
       delay 0.25
       set newIDs to {}
@@ -387,7 +412,9 @@ function execOsascript(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile("osascript", args, { timeout: TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: "utf8" }, (error, stdout, stderr) => {
       if (error) {
-        reject(Object.assign(error, { stderr: String(stderr || "") }));
+        // A deadline ends osascript with a signal and nothing on stderr. Say so, so it isn't read as a Mail error.
+        const timedOut = Boolean((error as { killed?: boolean }).killed) || (error as { signal?: string }).signal === "SIGTERM";
+        reject(Object.assign(error, { stderr: String(stderr || ""), timedOut }));
         return;
       }
       resolve(String(stdout));
@@ -395,31 +422,85 @@ function execOsascript(args: string[]): Promise<string> {
   });
 }
 
-/** Mail's own error numbers, turned into the contract's codes. The message is never the raw AppleScript text. */
-export function mailError(number: number, text: string): ToolError {
+const WRITE_TIMEOUT = "Mail took too long to answer, and the change may still have gone through. Check Mail before trying again.";
+
+/**
+ * Mail's own error numbers, turned into the contract's codes. The message is never the raw AppleScript text.
+ * A timeout on a read is worth one retry. On a write it isn't: Mail may have done it before the answer was lost.
+ */
+export function mailError(number: number, text: string, write = false): ToolError {
   if (number === -1743 || /-1743|not authori[sz]ed/i.test(text)) {
     return new ToolError("needs_reauth", "Allow this app to control Mail in System Settings → Privacy & Security → Automation, then try again.");
   }
   if (number === -600 || number === -609 || /-60[09]\b|isn.t running|connection is invalid/i.test(text)) {
-    return new ToolError("upstream_error", "Mail isn't running. Open Mail and try again.", true);
+    return new ToolError("upstream_error", "Mail isn't running. Open Mail and try again.", !write);
   }
   if (number === -1712 || /-1712|timed out/i.test(text)) {
-    return new ToolError("upstream_error", "Mail took too long to answer. Try again in a moment.", true);
+    return write ? new ToolError("upstream_error", WRITE_TIMEOUT) : new ToolError("upstream_error", "Mail took too long to answer. Try again in a moment.", true);
   }
   if (number === -404) return new ToolError("tool_error", "404 Requested entity was not found.");
   return new ToolError("tool_error", "Mail couldn't do that.");
 }
 
+/** Splits on commas outside quotes and angle brackets, in one pass, so `"Ruiz, Dana" <d@x>, b@y` is two people. */
+export function splitAddresses(value: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quoted = false;
+  let angle = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i] as string;
+    if (ch === "\\" && quoted && i + 1 < value.length) {
+      current += ch + (value[i + 1] as string);
+      i += 1;
+      continue;
+    }
+    if (ch === '"' && !angle) quoted = !quoted;
+    else if (ch === "<" && !quoted) angle = true;
+    else if (ch === ">" && !quoted) angle = false;
+    if (ch === "," && !quoted && !angle) {
+      out.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  out.push(current);
+  return out.map((item) => item.trim()).filter(Boolean);
+}
+
+const BARE_ADDRESS = /^[^\s<>@",;]+@[^\s<>@",;]+$/;
+
+/** One mailbox as address and display name. Folded or tabbed names become one line. A bad address is refused. */
+export function parseMailbox(value: string): { address: string; name: string } {
+  const text = value.trim();
+  let address = text;
+  let name = "";
+  if (text.endsWith(">")) {
+    const open = text.lastIndexOf("<");
+    if (open >= 0) {
+      address = text.slice(open + 1, -1).trim();
+      name = text.slice(0, open).trim();
+    }
+  }
+  const quotedName = name.length >= 2 && name.startsWith('"') && name.endsWith('"');
+  // An unquoted name with its own angle brackets is two addresses run together, not one person.
+  if (!quotedName && /[<>]/.test(name)) throw new ToolError("tool_error", `That address doesn't look right: ${text.replace(/\s+/g, " ").slice(0, 80)}`);
+  name = name.replace(/^"([\s\S]*)"$/, "$1").replace(/\\(.)/g, "$1").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!BARE_ADDRESS.test(address)) throw new ToolError("tool_error", `That address doesn't look right: ${text.replace(/\s+/g, " ").slice(0, 80)}`);
+  return { address, name };
+}
+
+/** An empty group such as `undisclosed-recipients:;` names no one, so it is left out rather than refused. */
+const EMPTY_GROUP = /^[^<>@"]*:\s*;$/;
+
 /** One recipient per line: the bare address, then a tab and the display name when there is one. */
 export function recipientLines(values: string[]): string {
   return values
-    .map((value) => {
-      const wrapped = /^(.*)<([^>]+)>\s*$/.exec(value.trim());
-      const address = (wrapped?.[2] ?? value).trim();
-      const name = (wrapped?.[1] ?? "").trim().replace(/^"(.*)"$/, "$1").replace(/[\t\r\n]/g, " ").trim();
-      return name ? `${address}\t${name}` : address;
-    })
-    .filter((line) => /@/.test(line))
+    .flatMap(splitAddresses)
+    .filter((value) => !EMPTY_GROUP.test(value))
+    .map(parseMailbox)
+    .map(({ address, name }) => (name ? `${address}\t${name}` : address))
     .join("\n");
 }
 
@@ -435,14 +516,19 @@ export function osascriptRunner(dir: string, exec: Exec = execOsascript): MailAp
   const jxaFile = place("mail", "js", JXA_SOURCE);
   const composeFile = place("compose", "applescript", COMPOSE_SOURCE);
 
+  const WRITES = new Set(["flags", "move", "copy", "trash", "mkdir"]);
+  const failure = (error: unknown, write: boolean): ToolError => {
+    if ((error as { timedOut?: boolean }).timedOut) return mailError(-1712, "", write);
+    const text = (error as { stderr?: string }).stderr ?? "";
+    const number = Number(/\((-?\d+)\)\s*$/.exec(text.trim())?.[1] ?? 0);
+    return mailError(number, text, write);
+  };
   const js = async <T>(op: string, args: Record<string, unknown>): Promise<T> => {
     let out: string;
     try {
       out = await exec(["-l", "JavaScript", jxaFile, JSON.stringify({ op, ...args })]);
     } catch (error) {
-      const text = (error as { stderr?: string }).stderr ?? "";
-      const number = Number(/\((-?\d+)\)\s*$/.exec(text.trim())?.[1] ?? 0);
-      throw mailError(number, text);
+      throw failure(error, WRITES.has(op));
     }
     let parsed: { ok?: T; error?: string; number?: number };
     try {
@@ -450,7 +536,7 @@ export function osascriptRunner(dir: string, exec: Exec = execOsascript): MailAp
     } catch {
       throw new ToolError("upstream_error", "Mail sent back something unreadable. Try again.", true);
     }
-    if (parsed.error !== undefined) throw mailError(Number(parsed.number ?? 0), parsed.error);
+    if (parsed.error !== undefined) throw mailError(Number(parsed.number ?? 0), parsed.error, WRITES.has(op));
     return parsed.ok as T;
   };
 
@@ -461,22 +547,28 @@ export function osascriptRunner(dir: string, exec: Exec = execOsascript): MailAp
     peek: (account, refs, preview) => js("peek", { account, refs, preview }),
     source: (account, refs) => js("source", { account, refs }),
     findByMessageId: (account, paths, mids) => js("findMid", { account, paths, mids }),
-    findBySubject: (account, paths, subject, limit) => js("findSubject", { account, paths, subject, limit }),
+    findBySubject: (account, paths, subject, limit, since) => js("findSubject", { account, paths, subject, limit, ...(since ? { since } : {}) }),
     setFlags: async (account, path, ids, flags) => { await js("flags", { account, path, ids, ...flags }); },
     move: async (account, path, ids, dest) => { await js("move", { account, path, ids, dest }); },
     copy: async (account, path, ids, dest) => { await js("copy", { account, path, ids, dest }); },
     trash: async (account, path, ids) => { await js("trash", { account, path, ids }); },
     createMailbox: async (account, path) => { await js("mkdir", { account, path }); },
     compose: async (input) => {
+      const to = recipientLines(input.to);
+      const cc = recipientLines(input.cc);
+      const bcc = recipientLines(input.bcc);
+      const bodyFile = join(dir, `body-${randomBytes(12).toString("hex")}.txt`);
+      writeFileSync(bodyFile, input.body, { mode: 0o600 });
       let out: string;
       try {
-        out = (await exec([composeFile, input.mode, input.account, input.from, input.subject, input.body, recipientLines(input.to), recipientLines(input.cc), recipientLines(input.bcc)])).trim();
+        out = (await exec([composeFile, input.mode, input.account, input.from, input.subject, bodyFile, to, cc, bcc])).trim();
       } catch (error) {
-        const text = (error as { stderr?: string }).stderr ?? "";
-        const number = Number(/\((-?\d+)\)\s*$/.exec(text.trim())?.[1] ?? 0);
-        throw mailError(number, text);
+        throw failure(error, true);
+      } finally {
+        rmSync(bodyFile, { force: true });
       }
       if (out === "sent") return { sent: true };
+      if (out === "error:drafts") throw new ToolError("upstream_error", "Mail couldn't read Drafts, so nothing was saved. Try again.");
       if (out.startsWith("draft:")) {
         const rest = out.slice(6);
         if (rest === "ambiguous") return { draftId: null, ambiguous: true };

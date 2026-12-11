@@ -6,6 +6,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const os = require('node:os');
 const { chromium } = require('playwright');
 
 const fake = require(path.resolve(__dirname, '../../scripts/demo/fake.js'));
@@ -21,6 +22,8 @@ mkdirSync(OUT, { recursive: true });
 let child = null;
 function stop() { if (child) { try { process.kill(-child.pid, 'SIGTERM'); } catch (e) { /* already gone */ } child = null; } }
 process.on('exit', stop);
+// A runner timeout ends this harness with a signal, which skips 'exit'. Stop the detached demo first.
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGALRM']) process.on(sig, () => { stop(); process.exit(128 + (os.constants.signals[sig] || 15)); });
 
 async function boot() {
   if (!existsSync(path.join(serverDir, 'node_modules', '.bin', 'tsx'))) execFileSync('npm', ['ci', '--include=dev'], { cwd: serverDir, stdio: 'ignore' });

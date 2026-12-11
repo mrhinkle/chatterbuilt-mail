@@ -30,10 +30,21 @@ import type {
 
 /** Newest candidates per mailbox whose headers are read when a query needs them (to:, cc:, list:, free text). */
 const HEADER_CAP = 300;
+/**
+ * Free text also matches the body, but Mail reads a body at about a third of a second, so only the newest this many
+ * per mailbox are read for it, in runs of PAGE_CHUNK so no run nears osascript's time limit. Headers cover the rest.
+ */
+const TEXT_BODY_CAP = 40;
 /** Newest candidates per mailbox searched for a filename. Each one costs a full source read. */
 const FILENAME_CAP = 100;
-/** Messages per mailbox considered when a thread is rebuilt from its subject. */
-const THREAD_MATCH = 50;
+/**
+ * Messages per mailbox considered when a thread is rebuilt from its subject. With the root's date known, only mail
+ * received since then is a candidate, so the bound is only a backstop. Without it, the newest 200 are read.
+ */
+const THREAD_MATCH = 2_000;
+const THREAD_MATCH_UNDATED = 200;
+/** Replies can carry a slightly earlier date than the root when clocks differ. */
+const THREAD_SKEW_MS = 2 * 86_400_000;
 const PEEK_CHUNK = 100;
 const PAGE_CHUNK = 40;
 const PREVIEW_CHARS = 200;
@@ -47,6 +58,7 @@ const SUBJECT_MEMORY = 5_000;
 const FILTERS = "Filters aren't available for this account type.";
 const NO_ATTACHMENTS = "Attachments aren't available for Apple Mail yet. Remove them, or send this one from Mail.";
 const NO_FORWARD_FILES = "This message has attachments, and Apple Mail can't forward them from here. Forward it from Mail.";
+const NO_DRAFT_FILES = "This draft has attachments, and Apple Mail can't keep them from here. Edit or send it in Mail.";
 const NOT_CONFIRMED = "Mail saved the draft but couldn't confirm which one it is. Check Drafts in Mail before trying again.";
 /**
  * Not mail folders: Apple Notes' IMAP folder, Gmail's own `[Gmail]` container (its children, such as All Mail, stay),
@@ -57,7 +69,8 @@ const ARCHIVE_NAMES = ["archive", "archives", "all mail"];
 
 export interface AppleMailAccount {
   id: string;
-  /** Mail's own name for the account, which every script call uses. */
+  /** Mail's account UUID, which every script call uses. The name can change while the bridge runs. */
+  uuid: string;
   name: string;
   email: string;
   emails: string[];
@@ -111,6 +124,8 @@ interface DraftMeta {
 interface DraftBookData {
   alias: Record<string, string>;
   meta: Record<string, DraftMeta>;
+  /** Mail's current draft id → the id the page was given, so a list shows the draft under the id the page knows. */
+  shown?: Record<string, string>;
 }
 
 /**
@@ -119,13 +134,13 @@ interface DraftBookData {
  * In-Reply-To the bridge can read back. Kept in a small JSON file so a restart doesn't lose it.
  */
 export class DraftBook {
-  private data: DraftBookData = { alias: {}, meta: {} };
+  private data: DraftBookData = { alias: {}, meta: {}, shown: {} };
 
   constructor(private readonly file?: string) {
     if (!file) return;
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<DraftBookData>;
-      this.data = { alias: parsed.alias ?? {}, meta: parsed.meta ?? {} };
+      this.data = { alias: parsed.alias ?? {}, meta: parsed.meta ?? {}, shown: parsed.shown ?? {} };
     } catch {
       /* first run, or an unreadable file: start empty */
     }
@@ -141,14 +156,33 @@ export class DraftBook {
     return current;
   }
 
-  point(from: string, to: string): void {
+  /** The id the page knows for Mail's draft `current`. */
+  shownAs(current: string): string {
+    return this.data.shown?.[current] ?? current;
+  }
+
+  /**
+   * Points `from`, and every id that pointed at it, at `to`, and lists `to` as `shown` (the id the page holds).
+   * Throws, changing nothing, if the file can't be written.
+   */
+  point(from: string, to: string, shown?: string): void {
+    const before = JSON.stringify(this.data);
+    const names = (this.data.shown ??= {});
+    const keep = shown ?? names[from] ?? from;
+    delete names[from];
+    if (keep !== to) names[to] = keep;
     for (const [key, value] of Object.entries(this.data.alias)) {
       if (value === from) this.data.alias[key] = to;
     }
     if (from !== to) this.data.alias[from] = to;
     const meta = this.data.meta[from];
     if (meta) this.data.meta[to] = meta;
-    this.save();
+    try {
+      this.save(true);
+    } catch (error) {
+      this.data = JSON.parse(before) as DraftBookData;
+      throw error;
+    }
   }
 
   meta(id: string): DraftMeta {
@@ -169,15 +203,17 @@ export class DraftBook {
     delete this.data.alias[id];
     delete this.data.meta[current];
     delete this.data.meta[id];
+    if (this.data.shown) delete this.data.shown[current];
     this.save();
   }
 
-  private save(): void {
+  /** `strict` for an alias the page will rely on after a restart. Elsewhere only a note is lost, and the draft is fine. */
+  private save(strict = false): void {
     if (!this.file) return;
     try {
       writeFileSync(this.file, JSON.stringify(this.data), { mode: 0o600 });
-    } catch {
-      /* the draft still exists in Mail; only the alias is lost */
+    } catch (error) {
+      if (strict) throw error;
     }
   }
 }
@@ -362,6 +398,8 @@ export class AppleMailProvider implements MailProvider {
   private readonly subjects = new Map<string, string>();
   /** Local id → where Mail keeps it. Fills from every list and lets a hash id open in this session. */
   private readonly located = new Map<string, Array<{ path: string; id: number }>>();
+  /** Mail message → thread id, from every list, so a later page can leave out threads an earlier page showed. */
+  private readonly rowThread = new Map<string, string>();
 
   constructor(options: AppleMailOptions) {
     this.runner = options.runner;
@@ -378,7 +416,7 @@ export class AppleMailProvider implements MailProvider {
       const emails = lower(row.emails);
       if (!row.enabled || emails.length === 0) continue;
       const id = appleMailAccountId(row.uuid);
-      this.accounts.set(id, { id, name: row.name, email: emails[0] ?? "", emails, label: row.name });
+      this.accounts.set(id, { id, uuid: row.uuid, name: row.name, email: emails[0] ?? "", emails, label: row.name });
     }
     return [...this.accounts.values()];
   }
@@ -394,6 +432,13 @@ export class AppleMailProvider implements MailProvider {
     rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.path.localeCompare(b.path) || b.id - a.id));
     const offset = offsetOf(pageToken);
     const threads = new Map<string, { hit: SearchHit; ids: Set<string> }>();
+    // Pages move by message, newest first, so a thread's newest message is on the first page that shows it. Its older
+    // messages further down belong to that page, not to a new row. Rows read on earlier pages say which threads those were.
+    const shown = new Set<string>();
+    for (const row of rows.slice(0, offset)) {
+      const thread = this.rowThread.get(key(row.path, row.id));
+      if (thread) shown.add(thread);
+    }
     let cursor = offset;
     let previewed = 0;
     outer: while (cursor < rows.length && threads.size < pageSize) {
@@ -414,6 +459,11 @@ export class AppleMailProvider implements MailProvider {
           continue;
         }
         const { message } = await this.summarize(account, box, peek);
+        this.noteRow(row, message.threadId);
+        if (shown.has(message.threadId)) {
+          cursor += 1;
+          continue;
+        }
         const existing = threads.get(message.threadId);
         if (!existing && threads.size >= pageSize) break outer;
         cursor += 1;
@@ -464,7 +514,7 @@ export class AppleMailProvider implements MailProvider {
     const copies = await this.messageCopies(account, messageId);
     const first = copies[0];
     if (!first) return null;
-    const [row] = await this.runner.source(account.name, [{ path: first.box.path, ids: [first.id] }]);
+    const [row] = await this.runner.source(account.uuid, [{ path: first.box.path, ids: [first.id] }]);
     if (!row?.source) return null;
     return { id: messageId, raw: Buffer.from(row.source, "utf8").toString("base64url") };
   }
@@ -482,18 +532,17 @@ export class AppleMailProvider implements MailProvider {
     const account = this.account(accountId);
     const box = (await this.layout(account)).boxes.find((item) => item.role === "DRAFT");
     if (!box) return [];
-    const [scan] = await this.runner.scan(account.name, [box.path], ["date"]);
-    const ids = (scan?.ids ?? []).slice(0, PEEK_CHUNK);
+    const [scan] = await this.runner.scan(account.uuid, [box.path], ["date"]);
+    const ids = scan?.ids ?? [];
     const head = ids.slice(0, this.previewRows);
-    const tail = ids.slice(head.length);
-    const peeks = [
-      ...(head.length > 0 ? await this.runner.peek(account.name, [{ path: box.path, ids: head }], PREVIEW_CHARS) : []),
-      ...(tail.length > 0 ? await this.runner.peek(account.name, [{ path: box.path, ids: tail }], 0) : []),
-    ];
+    const peeks = head.length > 0 ? await this.runner.peek(account.uuid, [{ path: box.path, ids: head }], PREVIEW_CHARS) : [];
+    for (let i = head.length; i < ids.length; i += PEEK_CHUNK) {
+      peeks.push(...await this.runner.peek(account.uuid, [{ path: box.path, ids: ids.slice(i, i + PEEK_CHUNK) }], 0));
+    }
     const out: DraftRecord[] = [];
     for (const peek of peeks) {
       const { message } = await this.summarize(account, box, peek);
-      out.push(this.draftRecord(draftKey(peek.id), message));
+      out.push(this.draftRecord(this.book.shownAs(draftKey(peek.id)), message));
     }
     return out;
   }
@@ -519,7 +568,7 @@ export class AppleMailProvider implements MailProvider {
     if (!path || path.toUpperCase() === "INBOX" || HIDDEN.test(path)) throw new ToolError("tool_error", "That folder name can't be used.");
     const layout = await this.layout(account);
     if (!layout.boxes.some((box) => box.path === path)) {
-      await this.runner.createMailbox(account.name, path);
+      await this.runner.createMailbox(account.uuid, path);
       this.layouts.delete(account.id);
     }
     return userLabel(path);
@@ -557,7 +606,7 @@ export class AppleMailProvider implements MailProvider {
 
     if (read !== undefined || flagged !== undefined) {
       for (const [path, ids] of this.groupIds(copies)) {
-        await this.runner.setFlags(account.name, path, ids, { ...(read !== undefined ? { read } : {}), ...(flagged !== undefined ? { flagged } : {}) });
+        await this.runner.setFlags(account.uuid, path, ids, { ...(read !== undefined ? { read } : {}), ...(flagged !== undefined ? { flagged } : {}) });
       }
     }
     if (addBoxes.length === 0 && removeBoxes.length === 0) return;
@@ -570,7 +619,7 @@ export class AppleMailProvider implements MailProvider {
     }
     for (const group of byMessage.values()) {
       if (trash) {
-        for (const copy of group) if (copy.box.role !== "TRASH") await this.runner.trash(account.name, copy.box.path, [copy.id]);
+        for (const copy of group) if (copy.box.role !== "TRASH") await this.runner.trash(account.uuid, copy.box.path, [copy.id]);
         continue;
       }
       if (group.every((copy) => copy.box.role === "SENT" || copy.box.role === "DRAFT")) continue;
@@ -580,17 +629,21 @@ export class AppleMailProvider implements MailProvider {
       if (removed.length > 0) {
         const [first, ...rest] = removed;
         if (!first) continue;
+        // On Gmail through Mail a move into All Mail only drops a label, and deleting would trash the whole message,
+        // so every removed copy moves there. Elsewhere a folder holds a real copy: once the message has a place to
+        // stay, extra copies go to Trash instead of piling up in Archive.
+        const housed = !layout.gmailStyle && (targets.length > 0 || kept.some((copy) => copy.box.role === "ARCHIVE"));
         if (targets.length > 0) {
-          for (const target of targets.slice(1)) await this.runner.copy(account.name, first.box.path, [first.id], target.path);
-          await this.runner.move(account.name, first.box.path, [first.id], (targets[0] as Box).path);
+          for (const target of targets.slice(1)) await this.runner.copy(account.uuid, first.box.path, [first.id], target.path);
+          await this.runner.move(account.uuid, first.box.path, [first.id], (targets[0] as Box).path);
         } else if (first.box.role !== "ARCHIVE") {
-          const archive = await this.archiveBox(account);
-          await this.runner.move(account.name, first.box.path, [first.id], archive.path);
+          if (housed) await this.runner.trash(account.uuid, first.box.path, [first.id]);
+          else await this.runner.move(account.uuid, first.box.path, [first.id], (await this.archiveBox(account)).path);
         }
         for (const copy of rest) {
           if (copy.box.role === "ARCHIVE") continue;
-          const archive = await this.archiveBox(account);
-          await this.runner.move(account.name, copy.box.path, [copy.id], archive.path);
+          if (!layout.gmailStyle) await this.runner.trash(account.uuid, copy.box.path, [copy.id]);
+          else await this.runner.move(account.uuid, copy.box.path, [copy.id], (await this.archiveBox(account)).path);
         }
         continue;
       }
@@ -599,10 +652,10 @@ export class AppleMailProvider implements MailProvider {
       if (!source) continue;
       const onlyArchived = kept.every((copy) => copy.box.role === "ARCHIVE" || copy.box.role === "SENT" || copy.box.role === "DRAFT");
       if (onlyArchived && source.box.role === "ARCHIVE" && !layout.gmailStyle) {
-        for (const target of targets.slice(1)) await this.runner.copy(account.name, source.box.path, [source.id], target.path);
-        await this.runner.move(account.name, source.box.path, [source.id], (targets[0] as Box).path);
+        for (const target of targets.slice(1)) await this.runner.copy(account.uuid, source.box.path, [source.id], target.path);
+        await this.runner.move(account.uuid, source.box.path, [source.id], (targets[0] as Box).path);
       } else {
-        for (const target of targets) await this.runner.copy(account.name, source.box.path, [source.id], target.path);
+        for (const target of targets) await this.runner.copy(account.uuid, source.box.path, [source.id], target.path);
       }
     }
   }
@@ -610,11 +663,11 @@ export class AppleMailProvider implements MailProvider {
   async createDraft(accountId: string, input: OutgoingDraft): Promise<DraftRecord> {
     const account = this.account(accountId);
     this.refuseAttachments(input.attachments);
-    const from = this.fromAddress(account, input.fromEmail);
     const original = input.replyToMessageId ? await this.originalMessage(account, input.replyToMessageId) : null;
+    const from = this.fromAddress(account, input.fromEmail, original ? [...original.toRecipients, ...original.ccRecipients] : []);
     const subject = input.subject || (original ? reSubject(original.subject) : "");
     const body = this.bodyOf(input.body, input.htmlBody);
-    const saved = await this.runner.compose({ mode: "draft", account: account.name, from, subject, body, to: input.to, cc: input.cc, bcc: input.bcc });
+    const saved = await this.runner.compose({ mode: "draft", account: account.uuid, from, subject, body, to: input.to, cc: input.cc, bcc: input.bcc });
     if (!("draftId" in saved) || saved.draftId === null) throw new ToolError("tool_error", NOT_CONFIRMED);
     const id = draftKey(saved.draftId);
     const threadId = original?.threadId ?? input.threadId ?? "";
@@ -628,6 +681,7 @@ export class AppleMailProvider implements MailProvider {
     this.refuseAttachments(input.attachments);
     const current = await this.loadDraft(account, draftId);
     if (!current) throw notFound();
+    this.refuseDraftFiles(current.message);
     const was = current.message;
     const pick = <T>(present: boolean | undefined, value: T, fallback: T, empty: (v: T) => boolean): T => {
       if (present === true) return value;
@@ -641,13 +695,20 @@ export class AppleMailProvider implements MailProvider {
     const subject = pick(p?.subject, input.subject, was.subject, (v) => v === "");
     const bodyGiven = p ? p.body || p.htmlBody : Boolean(input.body || input.htmlBody);
     const body = bodyGiven ? this.bodyOf(input.body, input.htmlBody) : (was.plaintextBody ?? stripHtml(was.htmlBody ?? ""));
-    const from = this.fromAddress(account, input.fromEmail);
-    const saved = await this.runner.compose({ mode: "draft", account: account.name, from, subject, body, to, cc, bcc });
+    const from = this.fromAddress(account, input.fromEmail, [was.sender]);
+    const saved = await this.runner.compose({ mode: "draft", account: account.uuid, from, subject, body, to, cc, bcc });
     if (!("draftId" in saved) || saved.draftId === null) throw new ToolError("tool_error", NOT_CONFIRMED);
     const fresh = draftKey(saved.draftId);
-    this.book.point(current.resolved, fresh);
-    if (draftId !== current.resolved) this.book.point(draftId, fresh);
-    await this.runner.trash(account.name, current.box.path, [current.mailId]).catch(() => undefined);
+    try {
+      this.book.point(current.resolved, fresh, draftId);
+      if (draftId !== current.resolved) this.book.point(draftId, fresh, draftId);
+    } catch {
+      // Without the alias the page's id would stop working after a restart. Keep the original and drop the new copy.
+      const drafts = (await this.layout(account)).boxes.find((item) => item.role === "DRAFT");
+      if (drafts) await this.runner.trash(account.uuid, drafts.path, [saved.draftId]).catch(() => undefined);
+      throw new ToolError("tool_error", "The bridge couldn't save its draft records, so the draft wasn't changed. Check that the bridge's folder can be written, then try again.");
+    }
+    await this.runner.trash(account.uuid, current.box.path, [current.mailId]).catch(() => undefined);
     const meta = this.book.meta(fresh);
     return this.newDraftRecord(draftId, { subject, body, to, cc, bcc, threadId: input.threadId ?? meta.threadId ?? "" });
   }
@@ -656,7 +717,7 @@ export class AppleMailProvider implements MailProvider {
     const account = this.account(accountId);
     const current = await this.loadDraft(account, draftId);
     if (!current) throw notFound();
-    await this.runner.trash(account.name, current.box.path, [current.mailId]);
+    await this.runner.trash(account.uuid, current.box.path, [current.mailId]);
     this.book.forget(draftId);
   }
 
@@ -665,12 +726,13 @@ export class AppleMailProvider implements MailProvider {
     if (input.draftId) {
       const current = await this.loadDraft(account, input.draftId);
       if (!current) throw notFound();
+      this.refuseDraftFiles(current.message);
       const meta = this.book.meta(input.draftId);
       const original = meta.replyToMessageId ? await this.originalMessage(account, meta.replyToMessageId).catch(() => null) : null;
       const was = current.message;
       const body = (was.plaintextBody ?? stripHtml(was.htmlBody ?? "")) + (original ? quoteOf(original) : "");
-      await this.runner.compose({ mode: "send", account: account.name, from: this.fromAddress(account, input.fromEmail), subject: was.subject, body, to: was.toRecipients, cc: was.ccRecipients, bcc: was.bccRecipients });
-      await this.runner.trash(account.name, current.box.path, [current.mailId]).catch(() => undefined);
+      await this.runner.compose({ mode: "send", account: account.uuid, from: this.fromAddress(account, input.fromEmail, [was.sender]), subject: was.subject, body, to: was.toRecipients, cc: was.ccRecipients, bcc: was.bccRecipients });
+      await this.runner.trash(account.uuid, current.box.path, [current.mailId]).catch(() => undefined);
       this.book.forget(input.draftId);
       return this.sent(original?.threadId ?? meta.threadId ?? "", was.subject, was.toRecipients);
     }
@@ -678,7 +740,7 @@ export class AppleMailProvider implements MailProvider {
     const original = input.replyToMessageId ? await this.originalMessage(account, input.replyToMessageId) : null;
     const subject = input.subject || (original ? reSubject(original.subject) : "");
     const body = this.bodyOf(input.body, input.htmlBody) + (original ? quoteOf(original) : "");
-    await this.runner.compose({ mode: "send", account: account.name, from: this.fromAddress(account, input.fromEmail), subject, body, to: input.to, cc: input.cc, bcc: input.bcc });
+    await this.runner.compose({ mode: "send", account: account.uuid, from: this.fromAddress(account, input.fromEmail, original ? [...original.toRecipients, ...original.ccRecipients] : []), subject, body, to: input.to, cc: input.cc, bcc: input.bcc });
     return this.sent(original?.threadId ?? input.threadId ?? "", subject, input.to);
   }
 
@@ -698,7 +760,7 @@ export class AppleMailProvider implements MailProvider {
     if (audience.to.length === 0) throw new ToolError("tool_error", "There's no one to reply to on this message.");
     const subject = reSubject(original.subject);
     const body = this.bodyOf(input.body, input.htmlBody) + quoteOf(original);
-    await this.runner.compose({ mode: "send", account: account.name, from: this.fromAddress(account, undefined), subject, body, to: audience.to, cc: audience.cc, bcc: input.bcc });
+    await this.runner.compose({ mode: "send", account: account.uuid, from: this.fromAddress(account, undefined, [...original.toRecipients, ...original.ccRecipients]), subject, body, to: audience.to, cc: audience.cc, bcc: input.bcc });
     return this.sent(original.threadId, subject, audience.to);
   }
 
@@ -708,7 +770,7 @@ export class AppleMailProvider implements MailProvider {
     if (original.attachments.some((item) => !item.cid)) throw new ToolError("tool_error", NO_FORWARD_FILES);
     if (input.to.length === 0) throw new ToolError("tool_error", "Add someone to forward this to.");
     const subject = fwdSubject(original.subject);
-    await this.runner.compose({ mode: "send", account: account.name, from: this.fromAddress(account, undefined), subject, body: forwardBlock(original), to: input.to, cc: [], bcc: [] });
+    await this.runner.compose({ mode: "send", account: account.uuid, from: this.fromAddress(account, undefined, [...original.toRecipients, ...original.ccRecipients]), subject, body: forwardBlock(original), to: input.to, cc: [], bcc: [] });
     return this.sent(original.threadId, subject, input.to);
   }
 
@@ -731,7 +793,7 @@ export class AppleMailProvider implements MailProvider {
   private async layout(account: AppleMailAccount): Promise<Layout> {
     const cached = this.layouts.get(account.id);
     if (cached && this.now().getTime() - cached.at < LAYOUT_TTL_MS) return cached;
-    const rows: MailAppBox[] = await this.runner.mailboxes(account.name);
+    const rows: MailAppBox[] = await this.runner.mailboxes(account.uuid);
     const boxes: Box[] = rows
       .filter((row) => row.role !== null || !HIDDEN.test(row.path))
       .map((row) => ({ path: row.path, display: row.role === "INBOX" ? "INBOX" : row.path, role: row.role, count: row.count }));
@@ -773,7 +835,7 @@ export class AppleMailProvider implements MailProvider {
     if (plans.length === 0) return [];
     const fields = new Set<ScanField>();
     for (const plan of plans) fieldsFor(plan.q, fields);
-    const scans = await this.runner.scan(account.name, plans.map((plan) => plan.box.path), [...fields]);
+    const scans = await this.runner.scan(account.uuid, plans.map((plan) => plan.box.path), [...fields]);
     const byPath = new Map(scans.map((scan) => [scan.path, scan]));
     const decided: Row[] = [];
     const pending: Array<{ plan: (typeof plans)[number]; rows: Row[] }> = [];
@@ -799,8 +861,10 @@ export class AppleMailProvider implements MailProvider {
       pending.push({ plan, rows: rows.slice(0, HEADER_CAP) });
     }
     if (pending.length === 0) return decided;
-    const text = pending.some((item) => needsText(item.plan.q));
-    const peeks = await this.peekMany(account, pending.flatMap((item) => item.rows), text ? 4000 : 0);
+    const withBody = pending.filter((item) => needsText(item.plan.q)).flatMap((item) => item.rows.slice(0, TEXT_BODY_CAP));
+    const bodyKeys = new Set(withBody.map((row) => key(row.path, row.id)));
+    const peeks = await this.peekMany(account, pending.flatMap((item) => item.rows).filter((row) => !bodyKeys.has(key(row.path, row.id))), 0);
+    for (const [k, v] of await this.peekMany(account, withBody, 4000)) peeks.set(k, v);
     const byFilename: Array<{ plan: (typeof plans)[number]; rows: Row[] }> = [];
     for (const item of pending) {
       let rows = item.rows.filter((row) => {
@@ -820,7 +884,7 @@ export class AppleMailProvider implements MailProvider {
       else decided.push(...rows);
     }
     if (byFilename.length === 0) return decided;
-    const sources = await this.runner.source(account.name, byFilename.map((item) => ({ path: item.plan.box.path, ids: item.rows.map((row) => row.id) })));
+    const sources = await this.runner.source(account.uuid, byFilename.map((item) => ({ path: item.plan.box.path, ids: item.rows.map((row) => row.id) })));
     const text2 = new Map(sources.map((item) => [key(item.path, item.id), (item.source ?? "").toLowerCase()]));
     for (const item of byFilename) {
       let rows = item.rows;
@@ -834,11 +898,13 @@ export class AppleMailProvider implements MailProvider {
     return decided;
   }
 
+  /** Headers for many rows in one run. With text, a smaller run each, because every body costs Mail real time. */
   private async peekMany(account: AppleMailAccount, rows: Array<{ path: string; id: number }>, preview: number): Promise<Map<string, MailAppPeek>> {
     const out = new Map<string, MailAppPeek>();
-    for (let i = 0; i < rows.length; i += HEADER_CAP) {
-      const refs = this.refsOf(rows.slice(i, i + HEADER_CAP));
-      for (const peek of await this.runner.peek(account.name, refs, preview)) {
+    const chunk = preview > 0 ? PAGE_CHUNK : HEADER_CAP;
+    for (let i = 0; i < rows.length; i += chunk) {
+      const refs = this.refsOf(rows.slice(i, i + chunk));
+      for (const peek of await this.runner.peek(account.uuid, refs, preview)) {
         if (!peek.missing) out.set(key(peek.path, peek.id), peek);
       }
     }
@@ -855,13 +921,15 @@ export class AppleMailProvider implements MailProvider {
     return [...byPath].map(([path, ids]) => ({ path, ids }));
   }
 
-  /** Headers only. The stand-in bytes keep a hash id the same between the list and the full read. */
+  /**
+   * Headers only. A message with no Message-ID gets its id from where Mail keeps it (`am:` mailbox and Mail id), the
+   * same key in the list and the full read, so two look-alike messages never share an id.
+   */
   private async summarize(account: AppleMailAccount, box: Box, peek: MailAppPeek): Promise<{ message: MailMessage; messageIdHeader: string }> {
     const headers = peek.headers.replace(/\s+$/, "");
     const parsed = await parseMime(Buffer.from(`${headers}\r\n\r\n`, "utf8"));
     const labels = labelIdsFor(mapped(box), flagsOf(peek.read, peek.flagged));
-    const stand = Buffer.from(`am:${box.path}:${peek.id}`, "utf8");
-    const { message, messageIdHeader } = interpretParsed(account.id, parsed, stand, labels, peek.date);
+    const { message, messageIdHeader } = interpretParsed(account.id, parsed, Buffer.alloc(0), labels, peek.date, `am:${box.path}:${peek.id}`);
     message.raw = null;
     message.plaintextBody = null;
     message.htmlBody = null;
@@ -885,6 +953,14 @@ export class AppleMailProvider implements MailProvider {
     }
   }
 
+  private noteRow(row: { path: string; id: number }, threadId: string): void {
+    this.rowThread.set(key(row.path, row.id), threadId);
+    if (this.rowThread.size > SUBJECT_MEMORY * 4) {
+      const first = this.rowThread.keys().next().value;
+      if (first !== undefined) this.rowThread.delete(first);
+    }
+  }
+
   private noteSubject(threadId: string, subject: string): void {
     this.subjects.delete(threadId);
     this.subjects.set(threadId, subject);
@@ -894,16 +970,24 @@ export class AppleMailProvider implements MailProvider {
     }
   }
 
-  /** Every copy of every message on the thread: the root by Message-ID, then the rest by subject and headers. */
+  /**
+   * Every copy of every message on the thread: the root by Message-ID, then the rest by subject and headers, from the
+   * root's date on. Trash and Spam count only for a thread that is nowhere else, so a thread found with in:trash
+   * still opens, and archiving a live thread never touches its deleted copies.
+   */
   private async threadCopies(account: AppleMailAccount, threadId: string): Promise<Copy[]> {
     const layout = await this.layout(account);
-    const boxes = layout.boxes.filter((box) => box.role !== "TRASH" && box.role !== "SPAM");
+    const boxes = layout.boxes;
     const paths = boxes.map((box) => box.path);
     const refs: Array<{ path: string; id: number }> = [...(this.located.get(threadId) ?? [])];
     const root = rfcFromThreadId(threadId);
     let subject = this.subjects.get(threadId) ?? "";
+    let since: string | undefined;
     if (root) {
-      refs.push(...await this.runner.findByMessageId(account.name, paths, [root]));
+      const found = await this.runner.findByMessageId(account.uuid, paths, [root]);
+      refs.push(...found);
+      const dates = found.map((item) => Date.parse(item.date ?? "")).filter((value) => !Number.isNaN(value));
+      if (dates.length > 0) since = new Date(Math.min(...dates) - THREAD_SKEW_MS).toISOString();
       if (!subject && refs.length > 0) {
         const peeks = await this.peekMany(account, refs.slice(0, 1), 0);
         const peek = [...peeks.values()][0];
@@ -911,7 +995,7 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     const base = baseSubject(subject);
-    if (base) refs.push(...await this.runner.findBySubject(account.name, paths, base, THREAD_MATCH));
+    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, since ? THREAD_MATCH : THREAD_MATCH_UNDATED, since));
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);
@@ -924,14 +1008,26 @@ export class AppleMailProvider implements MailProvider {
       if (message.threadId !== threadId) continue;
       copies.push({ box, id: ref.id, message, messageIdHeader });
     }
-    return copies;
+    const binned = (copy: Copy) => copy.box.role === "TRASH" || copy.box.role === "SPAM";
+    return copies.some((copy) => !binned(copy)) ? copies.filter((copy) => !binned(copy)) : copies;
   }
 
   private async messageCopies(account: AppleMailAccount, messageId: string): Promise<Copy[]> {
-    const layout = await this.layout(account);
-    const refs: Array<{ path: string; id: number }> = [...(this.located.get(messageId) ?? [])];
+    const cached = this.located.get(messageId) ?? [];
     const rfc = rfcFromMessageId(messageId);
-    if (rfc && refs.length === 0) refs.push(...await this.runner.findByMessageId(account.name, layout.boxes.map((box) => box.path), [rfc]));
+    if (cached.length > 0) {
+      const copies = await this.copiesAt(account, messageId, cached);
+      // A move since the list loaded leaves the remembered place empty. Look the message up again.
+      if (copies.length > 0 || !rfc) return copies;
+      this.located.delete(messageId);
+    }
+    if (!rfc) return [];
+    const layout = await this.layout(account);
+    return this.copiesAt(account, messageId, await this.runner.findByMessageId(account.uuid, layout.boxes.map((box) => box.path), [rfc]));
+  }
+
+  private async copiesAt(account: AppleMailAccount, messageId: string, refs: Array<{ path: string; id: number }>): Promise<Copy[]> {
+    const layout = await this.layout(account);
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);
     const copies: Copy[] = [];
@@ -951,7 +1047,7 @@ export class AppleMailProvider implements MailProvider {
   private async fullMessages(account: AppleMailAccount, groups: Copy[][]): Promise<MailMessage[]> {
     const firsts = groups.map((group) => group[0]).filter((copy): copy is Copy => Boolean(copy));
     if (firsts.length === 0) return [];
-    const sources = await this.runner.source(account.name, this.refsOf(firsts.map((copy) => ({ path: copy.box.path, id: copy.id }))));
+    const sources = await this.runner.source(account.uuid, this.refsOf(firsts.map((copy) => ({ path: copy.box.path, id: copy.id }))));
     const byKey = new Map(sources.map((item) => [key(item.path, item.id), item.source]));
     const out: MailMessage[] = [];
     for (const group of groups) {
@@ -961,8 +1057,7 @@ export class AppleMailProvider implements MailProvider {
       const raw = Buffer.from(source, "utf8");
       const parsed = await parseMime(raw);
       const labels = [...new Set(group.flatMap((copy) => copy.message.labelIds))];
-      const stand = Buffer.from(`am:${first.box.path}:${first.id}`, "utf8");
-      const { message, messageIdHeader } = interpretParsed(account.id, parsed, stand, labels, first.message.date);
+      const { message, messageIdHeader } = interpretParsed(account.id, parsed, raw, labels, first.message.date, `am:${first.box.path}:${first.id}`);
       message.raw = raw.toString("base64url");
       message.viewUrl = mailUrl(messageIdHeader);
       if (!message.plaintextBody && message.htmlBody) message.plaintextBody = stripHtml(message.htmlBody);
@@ -984,7 +1079,7 @@ export class AppleMailProvider implements MailProvider {
     if (mailId === null) return null;
     const box = (await this.layout(account)).boxes.find((item) => item.role === "DRAFT");
     if (!box) return null;
-    const peeks = await this.runner.peek(account.name, [{ path: box.path, ids: [mailId] }], 0);
+    const peeks = await this.runner.peek(account.uuid, [{ path: box.path, ids: [mailId] }], 0);
     const peek = peeks.find((item) => item.id === mailId && !item.missing);
     if (!peek) return null;
     const summary = await this.summarize(account, box, peek);
@@ -1074,11 +1169,27 @@ export class AppleMailProvider implements MailProvider {
     if (attachments && attachments.length > 0) throw new ToolError("tool_error", NO_ATTACHMENTS);
   }
 
-  private fromAddress(account: AppleMailAccount, fromEmail: string | undefined): string {
-    if (!fromEmail) return "";
-    const want = emailOf(fromEmail);
-    if (!account.emails.includes(want)) throw new ToolError("tool_error", "Sending as that address is not available for this account.");
-    return want;
+  /** A draft rebuilt from here would lose its files, so a draft that has any stays in Mail untouched. */
+  private refuseDraftFiles(message: MailMessage): void {
+    if (message.attachments.length > 0) throw new ToolError("tool_error", NO_DRAFT_FILES);
+  }
+
+  /**
+   * Always an address of this account, so Mail never falls back to its default account. A requested address must be
+   * one of them. Otherwise the first of `prefer` that belongs to the account (the draft's own From, or the address a
+   * message was sent to), then the account's main address.
+   */
+  private fromAddress(account: AppleMailAccount, fromEmail: string | undefined, prefer: string[] = []): string {
+    if (fromEmail) {
+      const want = emailOf(fromEmail);
+      if (!account.emails.includes(want)) throw new ToolError("tool_error", "Sending as that address is not available for this account.");
+      return want;
+    }
+    for (const value of prefer) {
+      const candidate = emailOf(value);
+      if (account.emails.includes(candidate)) return candidate;
+    }
+    return account.email;
   }
 
   private groupIds(copies: Copy[]): Map<string, number[]> {
@@ -1103,7 +1214,7 @@ export class AppleMailProvider implements MailProvider {
       const hit = layout.boxes.find((box) => box.role === labelId);
       if (hit) return hit;
       if (labelId === "ARCHIVE" && create) {
-        await this.runner.createMailbox(account.name, "Archive");
+        await this.runner.createMailbox(account.uuid, "Archive");
         this.layouts.delete(account.id);
         const again = (await this.layout(account)).boxes.find((box) => box.path === "Archive");
         if (again) {

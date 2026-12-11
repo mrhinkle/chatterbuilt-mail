@@ -60,6 +60,15 @@ If they do:
 - Tell them this path keeps what Composio cannot: attachments on a reply, a same-account alias that stays in the thread, drafts that keep their threading headers, and Gmail filters (Settings → Filters, and a rule's Skip the inbox action). A different account is still a new email.
 - Do not also set `via: "composio"`. Do not declare `sync_now` on the artifact.
 
+## 1d. Apple Mail (only if they ask for it)
+
+Apple Mail comes through a bridge on their Mac (`docs/apple-mail.md`). It works only in the Claude desktop app on that Mac.
+
+- The copy needs a list of accounts: `gmail.via` is `"composio"` or `"chatterbuilt"`. If it is on Claude's own Gmail connector (`gmail: null`), set up Gmail through Composio (1b) or a server (1c) first, keeping the Gmail account they read now, and say why.
+- With the bridge installed and Claude Desktop restarted, call `list_accounts` on `host:chatterbuilt-apple-mail`. Use the ids it returns. Ask which to include; leave out an account that's already in the copy through Gmail.
+- Add each to `CONFIG.gmail.accounts` as `{ id, email, label, color, server: "host:chatterbuilt-apple-mail" }`, and declare that server with the hosted tool list (the capability table under step 5).
+- One read-only `search_threads` with `pageSize: 1` per account confirms it. Don't send, move, flag or save a draft as a test.
+
 ## 2. Collect the basics (AskUserQuestion, skip what memory answered)
 
 On a first install ask only for who they are and their voice (or offer to learn it from their sent mail), in one AskUserQuestion. Everything else below has a safe default or waits until they ask for that feature.

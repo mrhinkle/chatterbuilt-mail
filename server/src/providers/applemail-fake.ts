@@ -89,8 +89,9 @@ export class FakeMailApp implements MailAppRunner {
     return out;
   }
 
-  private account(name: string): FakeAccount {
-    const found = this.data.find((item) => item.name === name);
+  /** The runner is called with Mail's UUID, as the real one is. Tests' own helpers may use the name. */
+  private account(uuidOrName: string): FakeAccount {
+    const found = this.data.find((item) => item.uuid === uuidOrName) ?? this.data.find((item) => item.name === uuidOrName);
     if (!found) throw new Error("no such account");
     return found;
   }
@@ -163,20 +164,20 @@ export class FakeMailApp implements MailAppRunner {
       if (!box) continue;
       for (const m of box.messages) {
         const mid = header(m.raw, "message-id").replace(/^<|>$/g, "").toLowerCase();
-        if (mids.includes(mid)) out.push({ path, id: m.id });
+        if (mids.includes(mid)) out.push({ path, id: m.id, date: m.date });
       }
     }
     return out;
   }
 
-  async findBySubject(account: string, paths: string[], subject: string, limit: number): Promise<MailAppFound[]> {
-    this.note("findSubject", { account, paths, subject, limit });
+  async findBySubject(account: string, paths: string[], subject: string, limit: number, since?: string): Promise<MailAppFound[]> {
+    this.note("findSubject", { account, paths, subject, limit, ...(since ? { since } : {}) });
     const out: MailAppFound[] = [];
     for (const path of paths) {
       const box = this.account(account).boxes.find((item) => item.path === path);
       if (!box) continue;
       this.sorted(box)
-        .filter((m) => header(m.raw, "subject").toLowerCase().includes(subject.toLowerCase()))
+        .filter((m) => header(m.raw, "subject").toLowerCase().includes(subject.toLowerCase()) && (!since || m.date > since))
         .slice(0, limit)
         .forEach((m) => out.push({ path, id: m.id }));
     }
@@ -239,6 +240,8 @@ export class FakeMailApp implements MailAppRunner {
       `From: ${from}`,
       `To: ${input.to.join(", ")}`,
       ...(input.cc.length ? [`Cc: ${input.cc.join(", ")}`] : []),
+      // Mail keeps Bcc on a saved draft, and never on the copy it sends.
+      ...(input.mode === "draft" && input.bcc.length ? [`Bcc: ${input.bcc.join(", ")}`] : []),
       `Subject: ${input.subject}`,
       `Date: ${new Date(Date.UTC(2026, 11, 10, 12, this.sentCount)).toUTCString()}`,
       `Message-ID: <out-${this.sentCount}@fake.example>`,

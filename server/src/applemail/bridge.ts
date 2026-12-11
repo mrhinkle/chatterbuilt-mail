@@ -14,7 +14,14 @@ export interface BridgeOptions {
   /** Extra settings, mostly for tests. */
   env?: Env;
   logSink?: (line: string) => void;
+  /** Milliseconds now, for tests. */
+  now?: () => number;
 }
+
+/** Mail's accounts are read again at most this often, so one added or renamed in Mail shows up without a restart. */
+const ACCOUNTS_TTL_MS = 60_000;
+/** After a failed read (Mail closed, Automation not allowed yet), wait this long before asking Mail again. */
+const ACCOUNTS_RETRY_MS = 10_000;
 
 export interface Bridge {
   runtime: Runtime;
@@ -39,8 +46,8 @@ function localZone(): string {
  */
 export async function openAppleMailBridge(options: BridgeOptions): Promise<Bridge> {
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
+  const now = options.now ?? (() => Date.now());
   const provider = new AppleMailProvider({ runner: options.runner, drafts: new DraftBook(join(options.dataDir, "drafts.json")) });
-  await provider.refreshAccounts();
   const env: Env = {
     NODE_ENV: "development",
     MAIL_PROVIDER: "imap",
@@ -51,10 +58,40 @@ export async function openAppleMailBridge(options: BridgeOptions): Promise<Bridg
     ...options.env,
   };
   const runtime = await buildRuntime(env, { provider, ...(options.logSink ? { logSink: options.logSink } : {}) });
-  const accounts = provider.listAccounts();
-  for (const [index, account] of accounts.entries()) {
-    await runtime.store.upsertAccount(account, index);
+  const store = runtime.store;
+  const listStored = store.listAccounts.bind(store);
+  let checkedAt = Number.NEGATIVE_INFINITY;
+  let pending: Promise<void> | null = null;
+  const sync = async (): Promise<void> => {
+    try {
+      await provider.refreshAccounts();
+      for (const [index, account] of provider.listAccounts().entries()) await store.upsertAccount(account, index);
+      checkedAt = now();
+    } catch (error) {
+      checkedAt = now() - ACCOUNTS_TTL_MS + ACCOUNTS_RETRY_MS;
+      throw error;
+    }
+  };
+  // Every tool reads the account list from the store first, so that is where Mail is asked again. The first ask can
+  // wait on macOS's Automation prompt, or find Mail closed: the bridge stays up, and the next call tries again. With no
+  // accounts known yet, Mail's own error (such as "Allow this app to control Mail…") is what the caller sees.
+  store.listAccounts = async () => {
+    const known = await listStored();
+    if (known.length > 0 && now() - checkedAt < ACCOUNTS_TTL_MS) return known;
+    pending ??= sync().finally(() => { pending = null; });
+    try {
+      await pending;
+    } catch (error) {
+      if (known.length === 0) throw error;
+      runtime.logger.info("apple mail accounts not refreshed", { reason: error instanceof Error ? error.message : "unknown" });
+    }
+    return listStored();
+  };
+  try {
+    await sync();
+    runtime.logger.info("apple mail bridge ready", { accounts: provider.listAccounts().length });
+  } catch (error) {
+    runtime.logger.info("apple mail bridge started before Mail answered", { reason: error instanceof Error ? error.message : "unknown" });
   }
-  runtime.logger.info("apple mail bridge ready", { accounts: accounts.length });
   return { runtime, provider, close: () => runtime.close() };
 }

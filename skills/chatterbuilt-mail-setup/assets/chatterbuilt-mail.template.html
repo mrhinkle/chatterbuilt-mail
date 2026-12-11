@@ -305,6 +305,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .achip::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--acc, var(--faint)); }
 .achip[aria-pressed="true"] { color: var(--fg); background: color-mix(in srgb, var(--acc, #94a3b8) 16%, transparent); border-color: color-mix(in srgb, var(--acc, #94a3b8) 50%, transparent); }
 .achip[aria-pressed="false"] { opacity: 0.6; }
+.achip:disabled { opacity: 0.35; cursor: not-allowed; }
 .achip[aria-pressed="false"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--acc, var(--faint)); }
 .acctrow { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--line); }
 .acctrow .an { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
@@ -1544,13 +1545,14 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   }
   const gxNoAtt = (input) => { if (input.attachments && input.attachments.length) throw { code: "tool_error", message: "attachments don't go through Composio yet. Remove them, or send this one from Gmail" }; };
   const gxThreadOf = (msgId) => (gxMsg[msgId] && gxMsg[msgId].threadId) || "";
-  // Which account a call belongs to: the one on screen, or in All inboxes whoever owns the thread, message or draft.
-  // A list restored from this session's saved copy hasn't fetched anything yet, so the owner map is empty: the row
-  // itself says which account the thread is in.
+  // Which account a call belongs to: the one on screen, or in All inboxes the account of the row on screen, then
+  // whoever owns the thread, message or draft. A list restored from this session's saved copy hasn't fetched anything
+  // yet, so the owner map is empty, and the row is all there is.
   const rowAcct = (id) => { const t = id && state.threads.find((x) => x.id === id); const a = t && (t.acct || ((t.messages || [])[0] || {}).acct); return a ? acctById(a) : null; };
   function gxAcctFor(input) {
     if (!isAll()) return homeAcct();
-    return ownerOf("t", input.threadId) || rowAcct(input.threadId) || ownerOf("m", input.messageId) || ownerOf("m", input.replyToMessageId) || ownerOf("d", input.draftId) || curAcct();
+    // The row on screen first: an action goes to the account the row shows, even when another account knows that id.
+    return rowAcct(input.threadId) || ownerOf("t", input.threadId) || ownerOf("m", input.messageId) || ownerOf("m", input.replyToMessageId) || ownerOf("d", input.draftId) || curAcct();
   }
   // Up to n message summaries, in pages of 25 so each reply stays under Composio's inline limit.
   async function gxFetch(A, query, n, pageToken, opts) {
@@ -1622,6 +1624,9 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     let show = merged.filter((t) => gxWhen(t) >= cut), rest = merged.filter((t) => gxWhen(t) < cut);
     if (!show.length && rest.length) { show = rest.slice(0, input.pageSize || 25); rest = rest.slice(show.length); }
     show.forEach((t) => st.shown.add(gxKey(t)));
+    // Two accounts can return the same thread id (one message in both, ids built from its Message-ID). The row that
+    // stays on screen decides whose it is, not whichever answer came back last.
+    show.forEach((t) => { if (t.acct) gxOwner["t:" + t.id] = t.acct; });
     st.buf = rest;
     let next = null;
     if (rest.length || accts.some((A) => !st.done[A.id])) { next = "gxall:" + (++gxPageSeq); gxPages[next] = st; }
@@ -1954,8 +1959,9 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     if (!state.mcp) return Promise.resolve();
     if (GX) {
       gxLabelCache = {}; hostedLabelCache = {};
-      const own = [...new Set(GX.accounts.map((a) => a.server).filter((x) => x && x !== GX_SERVER))];
-      return Promise.all([state.mcp.invalidate(GX_SERVER)].concat(own.map((x) => state.mcp.invalidate(x))));
+      // Only the servers the accounts use: a copy whose accounts all name their own never declared the default one.
+      const used = [...new Set(GX.accounts.map((a) => a.server || GX_SERVER))];
+      return Promise.all(used.map((x) => state.mcp.invalidate(x)));
     }
     return tool ? state.mcp.invalidate(GMAIL, tool) : state.mcp.invalidate(GMAIL);
   };
@@ -4135,10 +4141,16 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     const box = $("acctChips"); if (!box) return;
     box.hidden = !isAll();
     if (box.hidden) { box.innerHTML = ""; return; }
-    box.innerHTML = GX.accounts.map((a) => { const c = acctColor(a), on = !allOff.includes(a.id); return '<button type="button" class="achip" data-acctchip="' + esc(a.id) + '" aria-pressed="' + on + '"' + (c ? ' style="--acc:' + c + '"' : "") + ' title="' + (on ? "Hide " : "Show ") + esc(acctName(a)) + ' in All inboxes">' + esc(acctName(a)) + '</button>'; }).join("");
+    // A chip shows what the list really asks for. An account that can't be reached here is shown, but off and disabled.
+    const shown = new Set(allAccts().map((a) => a.id));
+    box.innerHTML = GX.accounts.map((a) => {
+      const c = acctColor(a), on = shown.has(a.id);
+      if (a.offline) return '<button type="button" class="achip" disabled aria-pressed="false"' + (c ? ' style="--acc:' + c + '"' : "") + ' title="' + esc(acctName(a)) + ' needs the Claude desktop app on the Mac with the bridge">' + esc(acctName(a)) + '</button>';
+      return '<button type="button" class="achip" data-acctchip="' + esc(a.id) + '" aria-pressed="' + on + '"' + (c ? ' style="--acc:' + c + '"' : "") + ' title="' + (on ? "Hide " : "Show ") + esc(acctName(a)) + ' in All inboxes">' + esc(acctName(a)) + '</button>';
+    }).join("");
   }
   function setInAll(id, on) {
-    if (!on && GX.accounts.filter((a) => !allOff.includes(a.id) && a.id !== id).length === 0) { toast("Keep at least one account on.", "", 3000); return false; }
+    if (!on && GX.accounts.filter((a) => !a.offline && !allOff.includes(a.id) && a.id !== id).length === 0) { toast("Keep at least one account on.", "", 3000); return false; }
     allOff = on ? allOff.filter((x) => x !== id) : allOff.concat(id);
     ls.set("cm.allOff", JSON.stringify(allOff));
     if (isAll()) { resetMailbox(); renderAcctChips(); loadThreads(false); }
@@ -6569,7 +6581,9 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   // and saves it as a Gmail draft in the thread; the draft shows here (Load it), ready to edit and send.
   $("chatCopyBtn").addEventListener("click", () => {
     const t = state.thread; if (!t) return; const ms = t.messages || []; const last = ms[ms.length - 1] || {}; const A = GX ? curAcct() : null;
-    const txt = "Help me reply to this email, then save the reply as a Gmail draft in the same thread" + (A ? " (Gmail through " + (GX_HOSTED ? GX_SERVER : "Composio") + ", account " + A.id + ")" : "") + ".\n"
+    // An account with its own server (the Apple Mail bridge) is reached there, and its drafts aren't Gmail drafts.
+    const via = A ? (A.server ? mailboxName(A) + " through " + A.server : "Gmail through " + (GX_HOSTED ? GX_SERVER : "Composio")) : "";
+    const txt = "Help me reply to this email, then save the reply as a " + (A && A.server ? "draft" : "Gmail draft") + " in the same thread" + (A ? " (" + via + ", account " + A.id + ")" : "") + ".\n"
       + "Subject: " + (last.subject || "(no subject)") + "\nFrom: " + (last.sender || "") + "\nAccount: " + (curEmail() || "") + "\nThread id: " + (t.id || state.selectedId) + "\nIn Gmail: " + (t.viewUrl || "");
     const done = () => toast("Copied. Paste it into Claude chat. When Claude saves the draft, it shows on this thread: Load it, then Send.", "ok", 8000);
     try { navigator.clipboard.writeText(txt).then(done, () => openModal("Work on it in chat", '<p class="note">Copy this into Claude chat:</p><textarea class="copybox" readonly>' + esc(txt) + '</textarea>')); } catch { openModal("Work on it in chat", '<p class="note">Copy this into Claude chat:</p><textarea class="copybox" readonly>' + esc(txt) + '</textarea>'); }
@@ -6706,15 +6720,20 @@ body.drafts-mode #triageBtn { visibility: hidden; }
       const lt = await mcp.listTools();
       const by = {}; (lt.servers || []).forEach((s) => { by[s.server] = s; });
       const g = by[GX ? GX_SERVER : GMAIL];
-      if (!g && GX) { setStatus(GX_SERVER + " not connected", "err"); list.innerHTML = '<div class="empty"><h2>' + esc(GX_SERVER) + ' isn\'t connected</h2><p>Your Gmail goes through ' + esc(GX_SERVER) + '. Add it in claude.ai Settings → Connectors, then refresh this page.</p></div>'; return; }
-      if (!g) { setStatus("Gmail not connected", "err"); list.innerHTML = '<div class="empty"><h2>Gmail isn\'t connected</h2><p>Add Gmail in claude.ai Settings → Connectors, then refresh this page.</p></div>'; return; }
-      if (g.authStatus === "needs_reauth") { setStatus("reconnect Gmail", "err"); list.innerHTML = '<div class="empty"><h2>Reconnect Gmail</h2><p>Your Gmail connection lapsed. Reconnect it in claude.ai Settings → Connectors, then refresh.</p></div>'; return; }
+      // When every account names its own server, the copy's default server isn't used, so it needn't be connected.
+      const needDefault = !GX || GX.accounts.some((a) => !a.server || a.server === GX_SERVER);
+      if (needDefault) {
+        if (!g && GX) { setStatus(GX_SERVER + " not connected", "err"); list.innerHTML = '<div class="empty"><h2>' + esc(GX_SERVER) + ' isn\'t connected</h2><p>Your Gmail goes through ' + esc(GX_SERVER) + '. Add it in claude.ai Settings → Connectors, then refresh this page.</p></div>'; return; }
+        if (!g) { setStatus("Gmail not connected", "err"); list.innerHTML = '<div class="empty"><h2>Gmail isn\'t connected</h2><p>Add Gmail in claude.ai Settings → Connectors, then refresh this page.</p></div>'; return; }
+        if (g.authStatus === "needs_reauth") { setStatus("reconnect Gmail", "err"); list.innerHTML = '<div class="empty"><h2>Reconnect Gmail</h2><p>Your Gmail connection lapsed. Reconnect it in claude.ai Settings → Connectors, then refresh.</p></div>'; return; }
+      }
       const TA = taskAdapter(), CA = contactAdapter();
       const need = new Set([].concat(CONFIG.models.length ? [ROUTER] : [], TA ? [TA.server] : [], CA ? [CA.server] : [], voiceSrc() ? [NOTION] : [], CONFIG.calendar ? [CAL] : [], CONFIG.clay ? [CLAY] : [], CONFIG.enrich && CONFIG.enrich.server ? [CONFIG.enrich.server] : [], CONFIG.slack ? [SLACK] : [], (CONFIG.context || []).map((x) => x.server), (CONFIG.actions || []).map((x) => x.server)));
       const missing = [...need].filter((n) => !by[n] || by[n].authStatus === "needs_reauth");
       if (GX) {
         const away = GX.accounts.filter((a) => a.server && a.server !== GX_SERVER && (!by[a.server] || by[a.server].authStatus === "needs_reauth"));
         away.forEach((a) => { a.offline = true; });
+        if (away.length) renderAcctChips();
         if (away.length) toast(esc(away.map((a) => a.label || a.email).join(", ")) + " works only in the Claude desktop app on the Mac with the Chatterbuilt Mail bridge, so it's left out here.", "", 9000);
       }
       if (missing.length && window.__cbmStandalone) toast(esc(missing.join(", ")) + " isn't available outside Claude. Only this mailbox is connected here.", "", 9000);

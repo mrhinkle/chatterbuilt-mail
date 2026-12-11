@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -350,7 +350,7 @@ describe("Apple Mail provider: drafts and sending", () => {
     const draft = await provider.createDraft(ACCT, { to: ["Dana Ruiz <dana@acme.example>"], cc: [], bcc: [], subject: "", body: "Tuesday at 10 works.", replyToMessageId: msgId("<a2@acme.example>") });
     expect(draft.id).toMatch(/^d\d+$/);
     expect(draft.threadId).toBe(THREAD);
-    expect(app.composed[0]).toMatchObject({ mode: "draft", account: "iCloud", subject: "Re: Sponsorship for the spring summit", to: ["Dana Ruiz <dana@acme.example>"] });
+    expect(app.composed[0]).toMatchObject({ mode: "draft", account: UUID, subject: "Re: Sponsorship for the spring summit", to: ["Dana Ruiz <dana@acme.example>"] });
 
     const updated = await provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Tuesday at 11 works.", present: { to: false, cc: false, bcc: false, subject: false, body: true, htmlBody: false } });
     expect(updated.id).toBe(draft.id);
@@ -477,20 +477,52 @@ describe("osascript runner", () => {
     await expect(refused.accounts()).rejects.toMatchObject({ code: "needs_reauth" });
   });
 
-  it("passes compose values as arguments and reads the draft id", async () => {
+  it("passes compose values as arguments, the body in a private file it removes, and reads the draft id", async () => {
     const seen: string[][] = [];
-    const replies = ["draft:4521", "draft:ambiguous", "sent", "draft:"];
+    const bodies: string[] = [];
+    const replies = ["draft:4521", "draft:ambiguous", "sent", "draft:", "error:drafts"];
     const runner = osascriptRunner(dir(), async (args) => {
       seen.push(args);
+      const file = args[5] as string;
+      bodies.push(readFileSync(file, "utf8"));
+      expect(statSync(file).mode & 0o777).toBe(0o600);
       return `${replies.shift()}\n`;
     });
-    const input = { mode: "draft" as const, account: "iCloud", from: "", subject: "Say \"hi\"", body: "Line 1\nLine 2", to: ["a@b.example", "c@d.example"], cc: [], bcc: [] };
+    const input = { mode: "draft" as const, account: "UUID-1", from: "", subject: "Say \"hi\"", body: "Line 1\nLine 2", to: ["a@b.example", "c@d.example"], cc: [], bcc: [] };
     expect(await runner.compose(input)).toEqual({ draftId: 4521, ambiguous: false });
-    expect(seen[0]?.slice(1)).toEqual(["draft", "iCloud", "", "Say \"hi\"", "Line 1\nLine 2", "a@b.example\nc@d.example", "", ""]);
-    expect(recipientLines(["\"Dana Ruiz\" <dana@acme.example>", "Lee Park <lee@venue.example>", "bare@x.example", "not an address"])).toBe("dana@acme.example\tDana Ruiz\nlee@venue.example\tLee Park\nbare@x.example");
+    expect(seen[0]?.slice(1, 5)).toEqual(["draft", "UUID-1", "", "Say \"hi\""]);
+    expect(seen[0]?.slice(6)).toEqual(["a@b.example\nc@d.example", "", ""]);
+    expect(bodies[0]).toBe("Line 1\nLine 2");
+    expect(existsSync(seen[0]?.[5] as string)).toBe(false);
     expect(await runner.compose(input)).toEqual({ draftId: null, ambiguous: true });
     expect(await runner.compose({ ...input, mode: "send" })).toEqual({ sent: true });
     expect(await runner.compose(input)).toEqual({ draftId: null, ambiguous: false });
+    // Drafts couldn't be read first, so the script saved nothing.
+    await expect(runner.compose(input)).rejects.toThrow("nothing was saved");
+  });
+
+  it("keeps each recipient separate, and refuses a bad address before Mail sees it", async () => {
+    expect(recipientLines(["\"Dana Ruiz\" <dana@acme.example>", "Lee Park <lee@venue.example>", "bare@x.example"])).toBe("dana@acme.example\tDana Ruiz\nlee@venue.example\tLee Park\nbare@x.example");
+    // A folded name stays one person. A comma inside quotes is part of the name.
+    expect(recipientLines(["Dana\r\n Ruiz <dana@acme.example>", "\"Ruiz, Dana\" <dana@acme.example>, lee@venue.example"])).toBe("dana@acme.example\tDana Ruiz\ndana@acme.example\tRuiz, Dana\nlee@venue.example");
+    expect(recipientLines(["undisclosed-recipients:;", "a@b.example"])).toBe("a@b.example");
+    expect(() => recipientLines(["not an address"])).toThrow("doesn't look right");
+    expect(() => recipientLines(["Dana <dana@acme.example\nEve <eve@x.example>"])).toThrow("doesn't look right");
+    // Linear: a long run of brackets is refused at once.
+    const started = Date.now();
+    expect(() => recipientLines(["<".repeat(50_000) + "a@example.com"])).toThrow("doesn't look right");
+    expect(Date.now() - started).toBeLessThan(500);
+    const runner = osascriptRunner(dir(), async () => "sent");
+    await expect(runner.compose({ mode: "send", account: "UUID-1", from: "", subject: "x", body: "y", to: ["nope"], cc: [], bcc: [] })).rejects.toThrow("doesn't look right");
+  });
+
+  it("retries a read that ran out of time, and never a write", async () => {
+    const slow = osascriptRunner(dir(), async () => {
+      throw Object.assign(new Error("killed"), { stderr: "", timedOut: true });
+    });
+    await expect(slow.scan("UUID-1", ["INBOX"], [])).rejects.toMatchObject({ code: "upstream_error", retryable: true });
+    await expect(slow.move("UUID-1", "INBOX", [1], "Archive")).rejects.toMatchObject({ code: "upstream_error", retryable: false });
+    await expect(slow.compose({ mode: "send", account: "UUID-1", from: "", subject: "x", body: "y", to: ["a@b.example"], cc: [], bcc: [] })).rejects.toMatchObject({ retryable: false });
   });
 });
 
@@ -510,6 +542,192 @@ describe("Apple Mail bridge", () => {
       await expect(reg.call("create_filter", { account: ACCT, criteria: { from: "x" }, action: { skipInbox: true } })).rejects.toThrow("Filters aren't available");
       await reg.call("label_thread", { account: ACCT, threadId: THREAD, labelIds: ["STARRED"] });
       expect(app.box("iCloud", "INBOX").messages.filter((m) => m.flagged)).toHaveLength(2);
+    } finally {
+      await bridge.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Apple Mail provider: review fixes", () => {
+  it("talks to Mail by account UUID, so a renamed account keeps working", async () => {
+    const { app, provider } = await ready();
+    (app.data[0] as FakeAccount).name = "iCloud (renamed)";
+    const page = await provider.searchPage(ACCT, "", 25, undefined, "summary");
+    expect(page.hits).toHaveLength(2);
+    expect(app.calls.filter((call) => call.op !== "accounts").every((call) => call.args.account === UUID)).toBe(true);
+  });
+
+  it("finds every reply on a long thread, not just the newest fifty", async () => {
+    const { app } = await ready();
+    for (let i = 0; i < 60; i += 1) {
+      app.add("iCloud", "INBOX", mail({
+        From: "Dana Ruiz <dana@acme.example>",
+        To: "mark@icloud.example",
+        Subject: "Re: Sponsorship for the spring summit",
+        Date: new Date(Date.UTC(2026, 11, 4, 0, i)).toUTCString(),
+        "Message-ID": `<r${i}@acme.example>`,
+        "In-Reply-To": "<A1@acme.example>",
+        References: "<A1@acme.example>",
+      }, `Reply ${i}`));
+    }
+    const fresh = new AppleMailProvider({ runner: app, now: () => NOW });
+    await fresh.refreshAccounts();
+    await fresh.unlabelThread(ACCT, THREAD, ["UNREAD"]);
+    expect(app.box("iCloud", "INBOX").messages.filter((m) => /Sponsorship/.test(m.raw) && !m.read)).toHaveLength(0);
+    const subjectCall = app.calls.find((call) => call.op === "findSubject");
+    expect(subjectCall?.args.since).toBe("2026-11-29T14:00:00.000Z");
+    expect((await fresh.getThread(ACCT, THREAD))?.messages).toHaveLength(63);
+  });
+
+  it("opens a thread that is only in Trash, and leaves deleted copies out of a live thread", async () => {
+    const { app, provider } = await ready();
+    const gone = mail({ From: "Old <old@x.example>", To: "mark@icloud.example", Subject: "Old news", Date: "Mon, 30 Nov 2026 08:00:00 +0000", "Message-ID": "<gone@x.example>" }, "Bye.");
+    app.add("iCloud", "Deleted Messages", gone);
+    const binned = imapThreadId(ACCT, "", "", "<gone@x.example>", "");
+    expect((await provider.getThread(ACCT, binned))?.messages).toHaveLength(1);
+    app.add("iCloud", "Deleted Messages", DANA_2);
+    expect((await provider.getThread(ACCT, THREAD))?.messages).toHaveLength(3);
+    await provider.unlabelThread(ACCT, THREAD, ["INBOX"]);
+    expect(app.box("iCloud", "Deleted Messages").messages.filter((m) => m.raw === DANA_2)).toHaveLength(1);
+  });
+
+  it("looks a message up again when it moved after the list loaded", async () => {
+    const { app, provider, ids } = await ready();
+    await provider.searchPage(ACCT, "", 25, undefined, "summary");
+    await app.move(UUID, "INBOX", [ids.dana2 as number], "Archive");
+    expect(await provider.getMessageRaw(ACCT, msgId("<a2@acme.example>"))).not.toBeNull();
+  });
+
+  it("pages by thread, so a thread with an older message further down doesn't come back", async () => {
+    const { app, provider } = await ready();
+    app.add("iCloud", "INBOX", mail({ From: "Sam <sam@x.example>", To: "mark@icloud.example", Subject: "Lunch", Date: "Wed, 02 Dec 2026 12:00:00 +0000", "Message-ID": "<lunch@x.example>" }, "Thai?"));
+    const seen: string[] = [];
+    let token: string | undefined;
+    for (let i = 0; i < 6; i += 1) {
+      const page = await provider.searchPage(ACCT, "", 1, token, "summary");
+      seen.push(...page.hits.map((hit) => hit.id));
+      if (!page.nextPageToken) break;
+      token = page.nextPageToken;
+    }
+    expect(seen).toHaveLength(3);
+    expect(new Set(seen).size).toBe(3);
+  });
+
+  it("lists every draft, not just the first hundred", async () => {
+    const { app, provider } = await ready();
+    for (let i = 0; i < 105; i += 1) app.add("iCloud", "Drafts", mail({ From: "mark@icloud.example", To: "a@b.example", Subject: `Draft ${i}`, Date: new Date(Date.UTC(2026, 11, 1, 0, i)).toUTCString(), "Message-ID": `<d${i}@icloud.example>` }, "x"));
+    expect(await provider.listDraftMeta(ACCT)).toHaveLength(105);
+  });
+
+  it("leaves a draft with attachments alone instead of dropping its files", async () => {
+    const { app, provider } = await ready();
+    const id = app.add("iCloud", "Drafts", CONTRACT);
+    const draftId = `d${id}`;
+    await expect(provider.updateDraft(ACCT, draftId, { to: [], cc: [], bcc: [], subject: "", body: "new text" })).rejects.toThrow("has attachments");
+    await expect(provider.sendMessage(ACCT, { draftId, to: [], cc: [], bcc: [], subject: "", body: "" })).rejects.toThrow("has attachments");
+    expect(app.composed).toHaveLength(0);
+    expect(app.box("iCloud", "Drafts").messages.map((m) => m.id)).toEqual([id]);
+  });
+
+  it("keeps the original draft when its new id can't be saved", async () => {
+    const { app } = await ready();
+    const provider = new AppleMailProvider({ runner: app, drafts: new DraftBook(join(tmpdir(), "cbm-missing-dir", "nope", "drafts.json")), now: () => NOW });
+    await provider.refreshAccounts();
+    const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Hi", body: "One" });
+    await expect(provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Two" })).rejects.toThrow("wasn't changed");
+    const drafts = app.box("iCloud", "Drafts").messages;
+    expect(drafts.map((m) => `d${m.id}`)).toEqual([draft.id]);
+    expect((await provider.getDraft(ACCT, draft.id))?.plaintextBody?.trim()).toBe("One");
+  });
+
+  it("gives two look-alike messages without a Message-ID their own ids", async () => {
+    const { app, provider } = await ready();
+    const twin = (body: string) => mail({ From: "Bot <bot@x.example>", To: "mark@icloud.example", Subject: "Alert", Date: "Fri, 04 Dec 2026 09:00:00 +0000" }, body);
+    app.add("iCloud", "INBOX", twin("first"));
+    app.add("iCloud", "INBOX", twin("second"));
+    const page = await provider.searchPage(ACCT, "from:bot", 25, undefined, "summary");
+    expect(page.hits).toHaveLength(2);
+    expect(new Set(page.hits.map((hit) => hit.newest?.id)).size).toBe(2);
+  });
+
+  it("keeps Bcc on a saved draft", async () => {
+    const { provider } = await ready();
+    const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: ["quiet@x.example"], subject: "Hi", body: "One" });
+    expect((await provider.getDraft(ACCT, draft.id))?.bccRecipients).toEqual(["quiet@x.example"]);
+  });
+});
+
+describe("Apple Mail provider: second review", () => {
+  it("always names the sender, choosing the address the message was sent to, and keeps a draft's From", async () => {
+    const { app, provider, ids } = await ready();
+    const toAlias = mail({ From: "Sam <sam@x.example>", To: "mark@me.example", Subject: "Alias", Date: "Sat, 05 Dec 2026 08:00:00 +0000", "Message-ID": "<alias@x.example>" }, "Hi.");
+    app.add("iCloud", "INBOX", toAlias);
+    await provider.reply(ACCT, { messageId: msgId("<alias@x.example>"), body: "Hello", replyAll: false, cc: [], bcc: [] });
+    expect(app.composed.at(-1)?.from).toBe("mark@me.example");
+    await provider.reply(ACCT, { messageId: msgId("<a2@acme.example>"), body: "Hello", replyAll: false, cc: [], bcc: [] });
+    expect(app.composed.at(-1)?.from).toBe("mark@icloud.example");
+    void ids;
+    const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Hi", body: "One", fromEmail: "mark@me.example" });
+    await provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Two" });
+    expect(app.composed.at(-1)?.from).toBe("mark@me.example");
+    await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Plain", body: "x" });
+    expect(app.composed.at(-1)?.from).toBe("mark@icloud.example");
+  });
+
+  it("reads bodies for free text only for the newest few, in small runs", async () => {
+    const { app, provider } = await ready();
+    for (let i = 0; i < 120; i += 1) app.add("iCloud", "INBOX", mail({ From: "Feed <feed@x.example>", To: "mark@icloud.example", Subject: `Item ${i}`, Date: new Date(Date.UTC(2026, 10, 1, 0, i)).toUTCString(), "Message-ID": `<f${i}@x.example>` }, i === 3 ? "kiln" : "nothing"));
+    await provider.searchPage(ACCT, "kiln", 25, undefined, "full");
+    const bodyRuns = app.calls.filter((call) => call.op === "peek" && (call.args.preview as number) > 0);
+    const sizes = bodyRuns.map((call) => (call.args.refs as Array<{ ids: number[] }>).reduce((n, ref) => n + ref.ids.length, 0));
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(40);
+    // 40 per mailbox: the 123 in INBOX are cut to 40, the other mailboxes hold one each.
+    const inbox = bodyRuns.flatMap((call) => (call.args.refs as Array<{ path: string; ids: number[] }>).filter((ref) => ref.path === "INBOX").flatMap((ref) => ref.ids));
+    expect(inbox).toHaveLength(40);
+  });
+
+  it("lists an updated draft under the id the page holds", async () => {
+    const { provider } = await ready();
+    const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Hi", body: "One" });
+    await provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Two" });
+    await provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Three" });
+    const listed = await provider.listDraftMeta(ACCT);
+    expect(listed.map((d) => d.id)).toEqual([draft.id]);
+    expect((await provider.getDraft(ACCT, draft.id))?.plaintextBody?.trim()).toBe("Three");
+  });
+
+  it("doesn't leave a second copy in Archive when the message is already there", async () => {
+    const { app, provider, ids } = await ready();
+    const thread = imapThreadId(ACCT, "", "", "<l1@venue.example>", "");
+    await app.copy(UUID, "Archive", [ids.lee as number], "Projects");
+    await provider.labelThread(ACCT, thread, ["INBOX"]);
+    expect(app.box("iCloud", "INBOX").messages.filter((m) => m.raw === LEE)).toHaveLength(1);
+    await provider.unlabelThread(ACCT, thread, ["INBOX"]);
+    expect(app.box("iCloud", "Archive").messages.filter((m) => m.raw === LEE)).toHaveLength(1);
+    expect(app.box("iCloud", "INBOX").messages.filter((m) => m.raw === LEE)).toHaveLength(0);
+    expect(app.box("iCloud", "Deleted Messages").messages.filter((m) => m.raw === LEE)).toHaveLength(1);
+  });
+});
+
+describe("Apple Mail bridge: Mail not ready", () => {
+  it("starts anyway, says what Mail said, and picks the accounts up on the next call", async () => {
+    const { app } = world();
+    let refuse = true;
+    const runner = Object.create(app) as FakeMailApp;
+    runner.accounts = async () => {
+      if (refuse) throw new ToolError("needs_reauth", "Allow this app to control Mail in System Settings → Privacy & Security → Automation, then try again.");
+      return app.accounts();
+    };
+    const dataDir = mkdtempSync(join(tmpdir(), "cbm-bridge-"));
+    const bridge = await openAppleMailBridge({ runner, dataDir, logSink: () => {} });
+    try {
+      await expect(bridge.runtime.registry.call("list_accounts", {})).rejects.toMatchObject({ code: "needs_reauth" });
+      refuse = false;
+      const accounts = await bridge.runtime.registry.call("list_accounts", {}) as { accounts: Array<{ id: string }> };
+      expect(accounts.accounts.map((a) => a.id)).toEqual([ACCT]);
+      const list = await bridge.runtime.registry.call("search_threads", { account: ACCT, query: "is:unread" }) as { threads: unknown[] };
+      expect(list.threads).toHaveLength(1);
     } finally {
       await bridge.close();
       rmSync(dataDir, { recursive: true, force: true });
