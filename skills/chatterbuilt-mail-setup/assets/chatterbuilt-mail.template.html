@@ -1861,7 +1861,6 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     if (p && p.isError) throw hostedUnwrap({ code: "tool_error", result: p }, srv);
     return hostedRemember(A, p);
   }
-  // The connector path does not ship capabilities. Ask once, then hide filters only where the server says so.
   // The connector path does not ship capabilities. Ask once per server, then hide filters only where the server says so.
   // That is the copy's hosted server, and any account that names its own (the Apple Mail bridge).
   async function learnAccountCaps() {
