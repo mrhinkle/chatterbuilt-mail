@@ -86,13 +86,14 @@ const wrap = () => {
   global.results_dump = () => res.join('\n');
   const ok = (n, c, x) => res.push((c ? 'PASS ' : 'FAIL ') + n + (x ? '  ' + String(x).slice(0, 260) : ''));
 
-  async function open(name, noMac) {
+  async function open(name, noMac, before) {
     const ctx = await b.newContext({ viewport: { width: 1440, height: 900 } });
     await ctx.exposeFunction('cbmBridgeCall', (tool, input) => bridge.call(tool, input));
     const pg = await ctx.newPage();
     pg.setDefaultTimeout(20000);
     pg.on('pageerror', (e) => errs.push(name + ': ' + e.message));
     if (noMac) await pg.addInitScript(() => { window.__noMac = true; });
+    if (before) await pg.addInitScript(before.fn, before.arg);
     await pg.addInitScript(fake);
     await pg.addInitScript(noAhead);
     await pg.addInitScript(wrap);
@@ -157,6 +158,29 @@ const wrap = () => {
   ok('outside the desktop app, the page says where Apple Mail works', /works only in the Claude desktop app/.test(toastText), toastText);
   const stray = await onMac(pg);
   ok('and leaves it out of All inboxes without calling it', stray.length === 0 && (await pg.textContent('#list')).includes('Sponsorship for the spring summit'), JSON.stringify(stray.map((c) => c.tool)));
+  const opt = await pg.$eval('#acctSel', (s) => { const o = [...s.options].find((x) => /iCloud/.test(x.textContent)); return o ? { disabled: o.disabled, text: o.textContent } : null; }).catch(() => null);
+  ok('the switcher shows Apple Mail as desktop only and won\'t open it', !!opt && opt.disabled && /desktop app only/.test(opt.text), JSON.stringify(opt));
+  await closeToast(pg);
+  await pg.click('.thread[data-id="t1"]');
+  await pg.waitForSelector('#fromRow:not([hidden])', { timeout: 15000 }).catch(() => {});
+  const froms = await pg.$$eval('#fromSel option', (os) => os.map((o) => o.value));
+  ok('the From menu leaves out the Apple Mail address', froms.length > 0 && !froms.some((v) => v.startsWith('applemail_')), JSON.stringify(froms));
+  await pg.click('#setBtn'); await pg.click('#acctBtn');
+  await pg.waitForSelector('#modalBody .ainc', { timeout: 10000 }).catch(() => {});
+  const inc = await pg.$$eval('#modalBody .ainc', (ls) => ls.map((l) => ({ text: l.textContent, disabled: l.querySelector('input').disabled })));
+  ok('Settings shows Apple Mail\'s Show in All inboxes as disabled', inc.length === 3 && inc.some((x) => /desktop app only/.test(x.text) && x.disabled) && inc.filter((x) => !x.disabled).length === 2, JSON.stringify(inc));
+  await pg.keyboard.press('Escape'); await pg.click('#paletteBtn'); await pg.waitForTimeout(300);
+  const pal = await pg.$$eval('#palList [data-pi]', (x) => x.map((e) => e.textContent));
+  ok('the command palette doesn\'t offer to switch to Apple Mail', pal.some((t) => /Switch to Rivera Labs/.test(t)) && !pal.some((t) => /Switch to iCloud/.test(t)), JSON.stringify(pal.filter((t) => /Switch/.test(t))));
+  await pg.keyboard.press('Escape');
+  ok('and none of that called the Mac server', (await onMac(pg)).length === 0, JSON.stringify((await onMac(pg)).map((c) => c.tool)));
+  await pg.context().close();
+
+  // Last time you looked at the Apple Mail account. Here it can't open, so the page shows All inboxes instead.
+  pg = await open('web-saved', true, { fn: (id) => { try { localStorage.setItem('cm.acct', id); } catch (e) {} }, arg: ACCT });
+  await pg.waitForSelector('.thread[data-id]', { timeout: 30000 });
+  await pg.waitForTimeout(1500);
+  ok('a saved choice of Apple Mail opens All inboxes here, without calling the Mac server', (await pg.inputValue('#acctSel')) === '-1' && (await pg.textContent('#list')).includes('Sponsorship for the spring summit') && (await onMac(pg)).length === 0, (await pg.inputValue('#acctSel')) + ' ' + JSON.stringify((await onMac(pg)).map((c) => c.tool)));
   await pg.context().close();
 
   ok('no page errors', errs.length === 0, errs.join(' | '));

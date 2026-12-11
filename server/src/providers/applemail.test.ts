@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openAppleMailBridge } from "../applemail/bridge.js";
 import { ToolError } from "../errors.js";
+import { Repo } from "../store/repo.js";
 import { AppleMailProvider, DraftBook, appleMailAccountId, baseSubject, evaluate, scopedId } from "./applemail.js";
 import { FakeMailApp, type FakeAccount } from "./applemail-fake.js";
-import { mailError, osascriptRunner, recipientLines } from "./applemail-script.js";
+import { execFailure, MAIL_ANSWER_TOO_BIG, mailError, osascriptRunner, recipientLines } from "./applemail-script.js";
 import { imapMessageId, imapThreadId } from "./imap-identity.js";
 
 const UUID = "F4AE755A-1111-2222-3333-444455556666";
@@ -934,6 +935,64 @@ describe("Apple Mail provider: fifth review", () => {
     expect((await provider.listLabels(acct)).some((label) => label.name === "Archive")).toBe(true);
   });
 
+  it("keeps older matches the scan decided when other rows still need headers", async () => {
+    const { app, provider } = await ready();
+    const at = (month: number, minute: number) => new Date(Date.UTC(2026, month, 1, 0, minute)).toUTCString();
+    for (let i = 0; i < 320; i += 1) app.add("iCloud", "Archive", mail({ From: "Bob <bob@x.example>", To: "mark@icloud.example", Subject: `Note ${i}`, Date: at(0, i), "Message-ID": `<b${i}@x.example>` }, "hi"), { read: true });
+    for (let i = 0; i < 310; i += 1) app.add("iCloud", "Archive", mail({ From: "Other <o@x.example>", To: "mark@icloud.example", Subject: `Other ${i}`, Date: at(5, i), "Message-ID": `<o${i}@x.example>` }, "hi"), { read: true });
+    expect((await provider.searchPage(ACCT, "from:bob", 1, undefined, "summary")).resultCountEstimate).toBe(320);
+    expect((await provider.searchPage(ACCT, "from:bob OR to:zed@x.example", 1, undefined, "summary")).resultCountEstimate).toBe(320);
+  });
+
+  it("reads headers only for candidates with the thread's own subject", async () => {
+    const { app, provider } = await ready();
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Hi", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<hi1@x.example>" }, "Hello"));
+    app.add("iCloud", "INBOX", mail({ From: "Mark <mark@icloud.example>", To: "ana@x.example", Subject: "RE: hi", Date: "Fri, 04 Dec 2026 10:00:00 +0000", "Message-ID": "<hi2@x.example>", "In-Reply-To": "<hi1@x.example>", References: "<hi1@x.example>" }, "Hey"));
+    for (let i = 0; i < 40; i += 1) app.add("iCloud", "INBOX", mail({ From: "News <n@x.example>", To: "mark@icloud.example", Subject: `This week ${i}`, Date: "Sat, 05 Dec 2026 09:00:00 +0000", "Message-ID": `<n${i}@x.example>` }, "x"));
+    const peeked = () => app.calls.filter((call) => call.op === "peek").flatMap((call) => (call.args.refs as Array<{ ids: number[] }>).flatMap((ref) => ref.ids)).length;
+    const before = peeked();
+    const thread = await provider.getThread(ACCT, scopedId(ACCT, imapThreadId(ACCT, "", "", "<hi1@x.example>", "")));
+    expect(thread?.messages).toHaveLength(2);
+    expect(peeked() - before).toBeLessThanOrEqual(3);
+  });
+
+  it("tells an answer too big for one read from a slow Mail", async () => {
+    const dirPath = mkdtempSync(join(tmpdir(), "cbm-am-"));
+    try {
+      const big = osascriptRunner(dirPath, async () => {
+        throw execFailure(Object.assign(new Error("stdout maxBuffer length exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }), "");
+      });
+      await expect(big.source("iCloud", [{ path: "INBOX", ids: [1, 2] }])).rejects.toMatchObject({ message: MAIL_ANSWER_TOO_BIG, retryable: false });
+      const slow = osascriptRunner(dirPath, async () => {
+        throw execFailure(Object.assign(new Error("killed"), { killed: true, signal: "SIGTERM" }), "");
+      });
+      await expect(slow.source("iCloud", [{ path: "INBOX", ids: [1] }])).rejects.toMatchObject({ message: "Mail took too long to answer. Try again in a moment.", retryable: true });
+    } finally {
+      rmSync(dirPath, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a thread's sources in smaller runs when one answer is too big", async () => {
+    const { app } = await ready();
+    const runner = Object.create(app) as FakeMailApp;
+    const sizes: number[] = [];
+    runner.source = async (account, refs) => {
+      const count = refs.reduce((sum, ref) => sum + ref.ids.length, 0);
+      sizes.push(count);
+      if (count > 1) throw new ToolError("tool_error", MAIL_ANSWER_TOO_BIG);
+      return app.source(account, refs);
+    };
+    const provider = new AppleMailProvider({ runner, drafts: new DraftBook(), now: () => NOW });
+    await provider.refreshAccounts();
+    const thread = await provider.getThread(ACCT, THREAD);
+    expect(thread?.messages).toHaveLength(3);
+    expect(thread?.messages.every((m) => (m.plaintextBody ?? "").length > 0)).toBe(true);
+    expect(sizes[0]).toBe(3);
+    runner.source = async () => { throw new ToolError("tool_error", MAIL_ANSWER_TOO_BIG); };
+    await expect(provider.getThread(ACCT, THREAD)).rejects.toThrow("too large");
+    expect((await provider.searchPage(ACCT, "filename:acme-msa.pdf", 25, undefined, "summary")).hits).toHaveLength(0);
+  });
+
   it("finds every reply of a thread with an encoded subject when nothing was listed first", async () => {
     const { app, provider } = await ready();
     const word = `=?UTF-8?B?${Buffer.from("Café plans", "utf8").toString("base64")}?=`;
@@ -945,6 +1004,52 @@ describe("Apple Mail provider: fifth review", () => {
 });
 
 describe("Apple Mail bridge: accounts change", () => {
+  it("answers before Mail does, so Claude Desktop sees it while macOS is still asking", async () => {
+    const { app } = world();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const runner = Object.create(app) as FakeMailApp;
+    runner.accounts = async () => {
+      await gate;
+      return app.accounts();
+    };
+    const dataDir = mkdtempSync(join(tmpdir(), "cbm-bridge-"));
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const bridge = await Promise.race([
+        openAppleMailBridge({ runner, dataDir, logSink: () => {} }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("waited for Mail before answering")), 8_000); }),
+      ]);
+      try {
+        const listed = bridge.runtime.registry.call("list_accounts", {}) as Promise<{ accounts: Array<{ id: string }> }>;
+        release();
+        expect((await listed).accounts.map((a) => a.id)).toEqual([ACCT]);
+      } finally {
+        await bridge.close();
+      }
+    } finally {
+      clearTimeout(timer);
+      release();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("refreshes the list for any reader of the store, not only one patched method", async () => {
+    const { app } = world();
+    let clock = 0;
+    const dataDir = mkdtempSync(join(tmpdir(), "cbm-bridge-"));
+    const bridge = await openAppleMailBridge({ runner: app, dataDir, logSink: () => {}, now: () => clock });
+    try {
+      expect(await Repo.prototype.listAccounts.call(bridge.runtime.store)).toHaveLength(1);
+      (app.data[0] as FakeAccount).enabled = false;
+      clock += 61_000;
+      expect(await Repo.prototype.listAccounts.call(bridge.runtime.store)).toHaveLength(0);
+    } finally {
+      await bridge.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("drops an account that was disabled in Mail", async () => {
     const { app } = world();
     let clock = 0;

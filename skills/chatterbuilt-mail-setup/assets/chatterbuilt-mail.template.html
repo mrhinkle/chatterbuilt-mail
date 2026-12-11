@@ -1049,9 +1049,11 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   const gxOwner = {}; // "t:" / "m:" / "d:" + id -> account id, so All inboxes knows whose thread, message or draft it is
   const acctById = (id) => (GX && id ? GX.accounts.find((a) => a.id === id) || null : null);
   const ownerOf = (kind, id) => (id ? acctById(gxOwner[kind + ":" + id]) : null);
+  // The account of a row on screen. It wins over gxOwner, which follows whichever account answered for that id last.
+  const rowAcct = (id) => { const t = id && state.threads.find((x) => x.id === id); const a = t && (t.acct || ((t.messages || [])[0] || {}).acct); return a ? acctById(a) : null; };
   const homeAcct = () => (!GX ? null : acctIdx >= 0 ? GX.accounts[acctIdx] || GX.accounts[0] : allAccts()[0]);
   // The account in play: the one on screen, or in All inboxes the open thread's account.
-  const curAcct = () => (isAll() && state.selectedId && ownerOf("t", state.selectedId)) || homeAcct();
+  const curAcct = () => (isAll() && state.selectedId && (rowAcct(state.selectedId) || ownerOf("t", state.selectedId))) || homeAcct();
   const curEmail = () => ((curAcct() && curAcct().email) || CONFIG.ownEmail || "");
   let OWN = ((homeAcct() && homeAcct().email) || CONFIG.ownEmail || "").toLowerCase();
   // Every address that's you, across accounts, so mail between your own accounts never counts as someone else's.
@@ -1552,7 +1554,6 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   // is the one on screen when the read began: if the list was reloaded meanwhile, the new row keeps what the list said.
   const rowNow = (id) => (id && state.threads.find((x) => x.id === id)) || null;
   const rowMoved = (t, A) => { if (t && A && state.threads.includes(t)) t.acct = A.id; };
-  const rowAcct = (id) => { const t = id && state.threads.find((x) => x.id === id); const a = t && (t.acct || ((t.messages || [])[0] || {}).acct); return a ? acctById(a) : null; };
   function gxAcctFor(input) {
     if (!isAll()) return homeAcct();
     // The row on screen first: an action goes to the account the row shows, even when another account knows that id.
@@ -4131,7 +4132,7 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   }
   const acctName = (a) => (a ? a.label || a.email || "that account" : "");
   async function setAccount(i) {
-    if (!GX || i === acctIdx || (i >= 0 && !GX.accounts[i]) || (i < 0 && !MULTI)) return;
+    if (!GX || i === acctIdx || (i >= 0 && (!GX.accounts[i] || GX.accounts[i].offline)) || (i < 0 && !MULTI)) return;
     // A draft open in the Drafts tab belongs to the account being left: save your edits to it, then close it.
     if (state.dSel) { if (state.dDirty && !state.readOnly && !state.dBusy) await saveDraftEdit(true); state.dSel = null; state.dCur = null; state.dDirty = false; }
     acctIdx = i < 0 ? -1 : i; ls.set("cm.acct", i < 0 ? "all" : GX.accounts[i].id);
@@ -4182,7 +4183,9 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     const sw = (a) => [""].concat(Object.keys(ACC_COLORS)).map((k) => { const on = k ? acctColorName(a) === k : !acctColor(a); return '<button type="button" class="swatch' + (k ? "" : " none") + (on ? " on" : "") + '" data-sw="' + esc(a.id) + '" data-c="' + k + '" aria-pressed="' + on + '" title="' + (k || "No color") + '" aria-label="' + (k || "No color") + '"' + (k ? ' style="--acc:' + ACC_COLORS[k] + '"' : "") + '></button>'; }).join("");
     const rows = GX.accounts.map((a) => '<div class="acctrow"><div class="an"><strong>' + esc(acctName(a)) + '</strong>' + (a.email && a.label ? '<span class="note">' + esc(a.email) + '</span>' : "") + '</div>'
       + '<div class="swatches" role="group" aria-label="Color for ' + esc(acctName(a)) + '">' + sw(a) + '</div>'
-      + (MULTI ? '<label class="ainc"><input type="checkbox" data-inc="' + esc(a.id) + '"' + (allOff.includes(a.id) ? "" : " checked") + '> Show in All inboxes</label>' : "") + '</div>').join("");
+      + (MULTI ? (a.offline
+        ? '<label class="ainc" title="Needs the Claude desktop app on the Mac with the bridge"><input type="checkbox" disabled' + (allOff.includes(a.id) ? "" : " checked") + '> Show in All inboxes (desktop app only)</label>'
+        : '<label class="ainc"><input type="checkbox" data-inc="' + esc(a.id) + '"' + (allOff.includes(a.id) ? "" : " checked") + '> Show in All inboxes</label>') : "") + '</div>').join("");
     const standalone = !!(window.__cbmStandalone && GX_HOSTED);
     const add = standalone ? '<p class="mrow"><a class="btn" id="addAcct" href="/connect">Add an account</a></p>' : "";
     delete modalBack.dataset.addSettled;
@@ -4221,7 +4224,7 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     ];
     if (!phoneMQ.matches) c.push([state.railOff ? "Show the thread list" : "Hide the thread list", "[", () => setRailOff(!state.railOff)]);
     if (!phoneMQ.matches && (state.paneW.rail || state.paneW.side)) c.push(["Reset pane sizes", "", resetPanes]);
-    if (MULTI) { if (acctIdx >= 0) c.push(["Show All inboxes", "", () => setAccount(-1)]); GX.accounts.forEach((a, i) => { if (i !== acctIdx) c.push(["Switch to " + acctName(a), "", () => setAccount(i)]); }); }
+    if (MULTI) { if (acctIdx >= 0) c.push(["Show All inboxes", "", () => setAccount(-1)]); GX.accounts.forEach((a, i) => { if (i !== acctIdx && !a.offline) c.push(["Switch to " + acctName(a), "", () => setAccount(i)]); }); }
     if (GX) c.push(["Account colors", "", openAccounts]);
     if (state.thread && panelOn()) c.push([(wideMQ.matches ? !state.sideOff : !state.ctxFold) ? "Hide context" : "Show context", "]", toggleContext]);
     if (state.thread) c.push(["Route to my systems", "o", openRoute, "route"], ["Snooze or remind me", "b", openSnooze, "snooze"], ["Formatted view", "", toggleFormatted, "html"], ["Insert a snippet", "", openSnippets, "snippets"], ["Refresh context", "", () => loadContext(true), "context"], ["Summarize thread", "", summarize], ["Archive thread", "e", () => $("archiveBtn").click()], ["Star or unstar", "s", () => $("starBtn").click()], ["Move to folder", "m", () => openPop(state.selectedId, $("moveBtn"), "move"), "move"], ["Unsubscribe from sender", "", () => openPop(state.selectedId, $("unsubBtn"), "unsub"), "unsub"], ["Three reply options", "", threeOptions, "predraft"], ["Add to contacts", "c", openContact, "contacts"], ["File as a task", "t", () => createTask(state.selectedId), "tasks"]);
@@ -5645,10 +5648,12 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   async function loadFromOpts() {
     if (!GX) return [];
     if (fromOpts) return fromOpts;
-    const rs = await Promise.allSettled(GX.accounts.map((A) => call(GMAIL, "list_send_as", { acct: A.id }, { cache: { staleTime: 600000, gcTime: 3600000 } })));
+    // An account that can't be reached here can't send either, so it isn't offered as a From address.
+    const live = GX.accounts.filter((A) => !A.offline);
+    const rs = await Promise.allSettled(live.map((A) => call(GMAIL, "list_send_as", { acct: A.id }, { cache: { staleTime: 600000, gcTime: 3600000 } })));
     const out = [];
     rs.forEach((r, i) => {
-      const A = GX.accounts[i]; const own = String(A.email || "").toLowerCase();
+      const A = live[i]; const own = String(A.email || "").toLowerCase();
       const l = r.status === "fulfilled" ? ((r.value && r.value.sendAs) || []).filter((x) => x.email && x.verified) : [];
       if (!l.length && own) l.push({ email: own, isPrimary: true, isDefault: true });
       l.forEach((x) => { if (!out.some((o) => o.acct === A.id && o.email === x.email)) out.push({ acct: A.id, email: x.email, isPrimary: !!x.isPrimary || x.email === own, isDefault: !!x.isDefault, label: A.label || A.email || A.id }); });
@@ -5656,7 +5661,7 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     return (fromOpts = out);
   }
   // The address a normal reply on this thread goes from: its account's default.
-  function homeFrom() { const A = (state.selectedId && ownerOf("t", state.selectedId)) || curAcct(); const l = (fromOpts || []).filter((o) => A && o.acct === A.id); return l.find((o) => o.isDefault) || l.find((o) => o.isPrimary) || l[0] || null; }
+  function homeFrom() { const A = (state.selectedId && (rowAcct(state.selectedId) || ownerOf("t", state.selectedId))) || curAcct(); const l = (fromOpts || []).filter((o) => A && o.acct === A.id); return l.find((o) => o.isDefault) || l.find((o) => o.isPrimary) || l[0] || null; }
   async function resetFrom() {
     state.from = null; const row = $("fromRow"); if (!row) return; row.hidden = true; $("fromNote").textContent = "";
     if (!GX) return;
@@ -6741,7 +6746,13 @@ body.drafts-mode #triageBtn { visibility: hidden; }
       if (GX) {
         const away = GX.accounts.filter((a) => a.server && a.server !== GX_SERVER && (!by[a.server] || by[a.server].authStatus === "needs_reauth"));
         away.forEach((a) => { a.offline = true; });
-        if (away.length) renderAcctChips();
+        if (away.length) {
+          // The switcher offers them, but can't open them here; a saved choice of one shows All inboxes instead.
+          const sel = $("acctSel");
+          GX.accounts.forEach((a, i) => { const o = sel && sel.querySelector('option[value="' + i + '"]'); if (o && a.offline) { o.disabled = true; o.textContent += " · desktop app only"; } });
+          if (MULTI && acctIdx >= 0 && GX.accounts[acctIdx] && GX.accounts[acctIdx].offline) { acctIdx = -1; if (sel) sel.value = "-1"; resetMailbox(); }
+          renderAcctChips();
+        }
         if (away.length) toast(esc(away.map((a) => a.label || a.email).join(", ")) + " works only in the Claude desktop app on the Mac with the Chatterbuilt Mail bridge, so it's left out here.", "", 9000);
       }
       if (missing.length && window.__cbmStandalone) toast(esc(missing.join(", ")) + " isn't available outside Claude. Only this mailbox is connected here.", "", 9000);

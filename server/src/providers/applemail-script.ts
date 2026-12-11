@@ -55,6 +55,8 @@ export interface MailAppFound {
   id: number;
   /** Date received, ISO. Set by the Message-ID lookup, so a thread knows how far back to look. */
   date?: string;
+  /** Mail's subject, decoded. Set by the subject lookup, so near misses are dropped before any header is read. */
+  subject?: string;
 }
 
 /** Message ids grouped by mailbox, so one osascript run can read across folders. */
@@ -239,10 +241,15 @@ function dispatch(Mail, a) {
     const out = [];
     for (const path of a.paths) {
       let mb; try { mb = box(acct, path); } catch (e) { continue; }
-      let ids = [];
       const want = a.since ? { _and: [{ subject: { _contains: a.subject } }, { dateReceived: { _greaterThan: new Date(a.since) } }] } : { subject: { _contains: a.subject } };
-      try { ids = mb.messages.whose(want).id(); } catch (e) { ids = []; }
-      ids.slice(0, a.limit).forEach((id) => out.push({ path: path, id: id }));
+      let found = [];
+      try {
+        const sel = mb.messages.whose(want);
+        const ids = sel.id();
+        const subjects = sel.subject();
+        found = same(ids, sel.id()) ? ids.map((id, i) => ({ id: id, subject: subjects[i] })) : pairs(mb, ids, (spec) => spec.subject()).map((p) => ({ id: p.id, subject: p.cols[p.at] }));
+      } catch (e) { found = []; }
+      found.slice(0, a.limit).forEach((f) => out.push({ path: path, id: f.id, subject: String(f.subject || "") }));
     }
     return out;
   }
@@ -408,13 +415,28 @@ const MAX_BUFFER = 64 * 1024 * 1024;
 /** Runs `osascript` with these arguments. No shell. */
 export type Exec = (args: string[]) => Promise<string>;
 
+/** Mail's answer didn't fit in one read. The provider reads fewer messages at a time when it sees this. */
+export const MAIL_ANSWER_TOO_BIG = "Mail's answer was too large to read in one go.";
+
+export function isTooBig(error: unknown): boolean {
+  return error instanceof ToolError && error.message === MAIL_ANSWER_TOO_BIG;
+}
+
+/**
+ * What ended an osascript run. A deadline ends it with a signal and nothing on stderr, so it isn't read as a Mail
+ * error. Going past maxBuffer also kills it, but that is an answer too big for one read, not a slow Mail.
+ */
+export function execFailure(error: Error, stderr: string): Error & { stderr: string; timedOut: boolean; tooBig: boolean } {
+  const tooBig = (error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+  const timedOut = !tooBig && (Boolean((error as { killed?: boolean }).killed) || (error as { signal?: string }).signal === "SIGTERM");
+  return Object.assign(error, { stderr, timedOut, tooBig });
+}
+
 function execOsascript(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile("osascript", args, { timeout: TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: "utf8" }, (error, stdout, stderr) => {
       if (error) {
-        // A deadline ends osascript with a signal and nothing on stderr. Say so, so it isn't read as a Mail error.
-        const timedOut = Boolean((error as { killed?: boolean }).killed) || (error as { signal?: string }).signal === "SIGTERM";
-        reject(Object.assign(error, { stderr: String(stderr || ""), timedOut }));
+        reject(execFailure(error, String(stderr || "")));
         return;
       }
       resolve(String(stdout));
@@ -538,6 +560,7 @@ export function osascriptRunner(dir: string, exec: Exec = execOsascript): MailAp
 
   const WRITES = new Set(["flags", "move", "copy", "trash", "mkdir"]);
   const failure = (error: unknown, write: boolean): ToolError => {
+    if ((error as { tooBig?: boolean }).tooBig) return new ToolError("tool_error", MAIL_ANSWER_TOO_BIG);
     if ((error as { timedOut?: boolean }).timedOut) return mailError(-1712, "", write);
     const text = (error as { stderr?: string }).stderr ?? "";
     const number = Number(/\((-?\d+)\)\s*$/.exec(text.trim())?.[1] ?? 0);

@@ -3,7 +3,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { ToolError, notFound } from "../errors.js";
 import { offsetOf } from "../paging.js";
 import { emailOf, fwdSubject, reSubject, replyAudience, stripHtml } from "./addresses.js";
-import type { MailAppBox, MailAppPeek, MailAppRefs, MailAppRunner, ScanField } from "./applemail-script.js";
+import { isTooBig, type MailAppBox, type MailAppPeek, type MailAppRefs, type MailAppRunner, type ScanField } from "./applemail-script.js";
 import { labelIdsFor, slugLabel, systemLabels, userLabel, type FolderRole, type MappedFolder } from "./imap-folders.js";
 import { interpretParsed, normalizeMessageId, rfcFromMessageId, rfcFromThreadId } from "./imap-identity.js";
 import { compileQuery, type PostFilter } from "./imap-search.js";
@@ -60,6 +60,7 @@ const FILTERS = "Filters aren't available for this account type.";
 const NO_ATTACHMENTS = "Attachments aren't available for Apple Mail yet. Remove them, or send this one from Mail.";
 const NO_FORWARD_FILES = "This message has attachments, and Apple Mail can't forward them from here. Forward it from Mail.";
 const NO_DRAFT_FILES = "This draft has attachments, and Apple Mail can't keep them from here. Edit or send it in Mail.";
+const MESSAGE_TOO_BIG = "This email is too large for the bridge to read from Mail (around 45 MB or more). Open it in Mail.";
 const NOT_CONFIRMED = "Mail saved the draft but couldn't confirm which one it is. Check Drafts in Mail before trying again.";
 /**
  * Not mail folders: Apple Notes' IMAP folder, Gmail's own `[Gmail]` container (its children, such as All Mail, stay),
@@ -553,7 +554,7 @@ export class AppleMailProvider implements MailProvider {
     const copies = await this.messageCopies(account, messageId);
     const first = copies[0];
     if (!first) return null;
-    const [row] = await this.runner.source(account.uuid, [{ path: first.box.path, ids: [first.id] }]);
+    const [row] = await this.readSources(account, [{ path: first.box.path, id: first.id }]);
     if (!row?.source) return null;
     return { id: messageId, raw: Buffer.from(row.source, "utf8").toString("base64url") };
   }
@@ -912,8 +913,15 @@ export class AppleMailProvider implements MailProvider {
         }))
         .filter((row) => evaluate(plan.q, row) !== false)
         .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.id - a.id));
-      if (plan.post.length === 0 && !rows.some((row) => evaluate(plan.q, row) === null)) {
-        appendAll(decided, rows);
+      if (plan.post.length === 0) {
+        // Rows the scan already matched stay whatever their age. Only rows it couldn't decide wait for headers, newest
+        // first, up to the cap.
+        const open: Row[] = [];
+        for (const row of rows) {
+          if (evaluate(plan.q, row) === true) decided.push(row);
+          else open.push(row);
+        }
+        if (open.length > 0) pending.push({ plan, rows: open.slice(0, HEADER_CAP) });
         continue;
       }
       pending.push({ plan, rows: rows.slice(0, HEADER_CAP) });
@@ -942,7 +950,7 @@ export class AppleMailProvider implements MailProvider {
       else decided.push(...rows);
     }
     if (byFilename.length === 0) return decided;
-    const sources = await this.runner.source(account.uuid, byFilename.map((item) => ({ path: item.plan.box.path, ids: item.rows.map((row) => row.id) })));
+    const sources = await this.readSources(account, byFilename.flatMap((item) => item.rows.map((row) => ({ path: item.plan.box.path, id: row.id }))), true);
     const text2 = new Map(sources.map((item) => [key(item.path, item.id), (item.source ?? "").toLowerCase()]));
     for (const item of byFilename) {
       let rows = item.rows;
@@ -967,6 +975,27 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     return out;
+  }
+
+  /**
+   * Message sources, all in one read when Mail's answer fits. When it doesn't, the run is halved until it does. A
+   * single message that still doesn't fit fails, or comes back without a source when `skipTooBig` is set.
+   */
+  private async readSources(account: AppleMailAccount, rows: Array<{ path: string; id: number }>, skipTooBig = false): Promise<Array<{ path: string; id: number; source: string | null }>> {
+    if (rows.length === 0) return [];
+    try {
+      return await this.runner.source(account.uuid, this.refsOf(rows));
+    } catch (error) {
+      if (!isTooBig(error)) throw error;
+      if (rows.length === 1) {
+        if (skipTooBig) return rows.map((row) => ({ path: row.path, id: row.id, source: null }));
+        throw new ToolError("tool_error", MESSAGE_TOO_BIG);
+      }
+      const half = Math.ceil(rows.length / 2);
+      const head = await this.readSources(account, rows.slice(0, half), skipTooBig);
+      const tail = await this.readSources(account, rows.slice(half), skipTooBig);
+      return [...head, ...tail];
+    }
   }
 
   private refsOf(rows: Array<{ path: string; id: number }>): MailAppRefs[] {
@@ -1058,7 +1087,14 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     const base = baseSubject(subject);
-    if (base) appendAll(refs, await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since));
+    if (base) {
+      // Mail matches any subject that contains the base ("Hi" finds "This week"), so keep only the same thread
+      // subject before reading headers. A candidate without a subject is kept, and the thread id check decides.
+      const same = (value: string) => baseSubject(value).replace(/\s+/g, " ").toLowerCase();
+      const want = same(base);
+      const found = await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since);
+      appendAll(refs, found.filter((item) => item.subject === undefined || same(item.subject) === want).map((item) => ({ path: item.path, id: item.id })));
+    }
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);
@@ -1111,7 +1147,7 @@ export class AppleMailProvider implements MailProvider {
   private async fullMessages(account: AppleMailAccount, groups: Copy[][]): Promise<MailMessage[]> {
     const firsts = groups.map((group) => group[0]).filter((copy): copy is Copy => Boolean(copy));
     if (firsts.length === 0) return [];
-    const sources = await this.runner.source(account.uuid, this.refsOf(firsts.map((copy) => ({ path: copy.box.path, id: copy.id }))));
+    const sources = await this.readSources(account, firsts.map((copy) => ({ path: copy.box.path, id: copy.id })));
     const byKey = new Map(sources.map((item) => [key(item.path, item.id), item.source]));
     const out: MailMessage[] = [];
     for (const group of groups) {

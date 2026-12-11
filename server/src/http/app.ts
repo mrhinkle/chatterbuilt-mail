@@ -22,7 +22,7 @@ import type { MailProvider } from "../providers/types.js";
 import { ReadService } from "../reads/service.js";
 import { WriteService } from "../writes/service.js";
 import { migrate } from "../store/migrate.js";
-import { Repo } from "../store/repo.js";
+import { Repo, type RepoOptions } from "../store/repo.js";
 import { openSql, type Sql } from "../store/sql.js";
 import { systemClock, type Clock } from "../sync/clock.js";
 import { JobService } from "../sync/jobs.js";
@@ -67,6 +67,8 @@ export interface ServerOptions {
   discover?: DiscoverDeps;
   /** Test-only scrypt cost for new passphrase hashes. Production leaves this unset. */
   passphraseCost?: PassphraseCost;
+  /** Refreshes the account list from outside the database before each read of it (the Apple Mail bridge). */
+  beforeAccounts?: RepoOptions["beforeAccounts"];
 }
 
 async function handleMcp(
@@ -154,7 +156,7 @@ export async function buildRuntime(env: Env = process.env, options: ServerOption
   const ownsSql = !options.sql;
   const sql: Sql = options.sql ?? await openSql(config);
   await migrate(sql);
-  const store = new Repo(sql);
+  const store = new Repo(sql, options.beforeAccounts ? { beforeAccounts: options.beforeAccounts } : {});
   const authStore = new AuthStore(sql);
   productionNeedsOwner(config, (await authStore.ownerPassphraseHash()) !== null);
   if (config.ownerTimezoneDefaulted) {

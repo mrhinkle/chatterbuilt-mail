@@ -191,7 +191,7 @@ export class FakeMailApp implements MailAppRunner {
       this.sorted(box)
         .filter((m) => decodeWords(header(m.raw, "subject")).toLowerCase().includes(subject.toLowerCase()) && (!since || m.date > since))
         .slice(0, limit)
-        .forEach((m) => out.push({ path, id: m.id }));
+        .forEach((m) => out.push({ path, id: m.id, subject: decodeWords(header(m.raw, "subject")) }));
     }
     return out;
   }

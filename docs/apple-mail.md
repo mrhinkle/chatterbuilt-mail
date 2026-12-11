@@ -26,7 +26,7 @@ It is a small program that runs on your Mac. Claude Desktop starts it, and the p
 - **Slower.** Each request to Mail takes about a second. Mail reads a message's text at about a third of a second each, so only the top 10 rows of a list get a preview line. The rest show none.
 - **Gmail accounts archive to All Mail.** On a Gmail or Google Workspace account in Mail, archiving moves the message to All Mail, never to a label called Archive and never to Trash. If All Mail is hidden from IMAP in Gmail's settings, or Gmail names it in a language the bridge doesn't know, archiving that account says so and changes nothing.
 - **Search has limits.** Free-text search reads the headers (subject, sender, recipients) of the newest 300 messages per folder and the body of the newest 40. `filename:` reads the newest 100. Gmail-only operators such as `category:` match nothing.
-- **Desktop only.** The bridge answers only in the Claude desktop app on that Mac, with Mail running. In a browser or on your phone, the page leaves Apple Mail out and says why. Your Gmail accounts still work there.
+- **Desktop only.** The bridge answers only in the Claude desktop app on that Mac, with Mail running. In a browser or on your phone, the page leaves Apple Mail out and says why: it isn't in All inboxes, the From menu or the command palette, the account switcher marks it "desktop app only", and its "Show in All inboxes" box is locked. If you last looked at it, the page opens All inboxes instead. Your Gmail accounts still work there.
 - **Open in Mail.** The link on a message is `message://…`, which opens it in Mail on that Mac.
 
 ## Install it

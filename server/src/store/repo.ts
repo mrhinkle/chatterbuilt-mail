@@ -72,8 +72,16 @@ export interface SyncState {
   lastSyncAt: string | null;
 }
 
+export interface RepoOptions {
+  /**
+   * Runs before every account list, so a source outside this database can bring it up to date first (the Apple Mail
+   * bridge asks Mail). It reads the table with `storedAccounts`, never `listAccounts`. A throw fails the list.
+   */
+  beforeAccounts?: (repo: Repo) => Promise<void>;
+}
+
 export class Repo {
-  constructor(private readonly sql: Sql) {}
+  constructor(private readonly sql: Sql, private readonly options: RepoOptions = {}) {}
 
   async upsertAccount(account: AccountRecord, position: number): Promise<void> {
     await this.sql.query(
@@ -116,7 +124,14 @@ export class Repo {
     return result.rows.length > 0;
   }
 
+  /** Every account, after `beforeAccounts` has had its say. Services read accounts only through this. */
   async listAccounts(): Promise<AccountRecord[]> {
+    if (this.options.beforeAccounts) await this.options.beforeAccounts(this);
+    return this.storedAccounts();
+  }
+
+  /** The accounts table as it stands. */
+  async storedAccounts(): Promise<AccountRecord[]> {
     const result = await this.sql.query<{
       id: string;
       email: string;

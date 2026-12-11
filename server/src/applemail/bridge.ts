@@ -6,6 +6,7 @@ import { isIanaZone, type Env } from "../config.js";
 import { buildRuntime, type Runtime } from "../http/app.js";
 import { AppleMailProvider, DraftBook } from "../providers/applemail.js";
 import type { MailAppRunner } from "../providers/applemail-script.js";
+import type { Repo } from "../store/repo.js";
 
 export interface BridgeOptions {
   runner: MailAppRunner;
@@ -57,18 +58,16 @@ export async function openAppleMailBridge(options: BridgeOptions): Promise<Bridg
     CBM_SECRET: randomBytes(32).toString("base64url"),
     ...options.env,
   };
-  const runtime = await buildRuntime(env, { provider, ...(options.logSink ? { logSink: options.logSink } : {}) });
-  const store = runtime.store;
-  const listStored = store.listAccounts.bind(store);
   let checkedAt = Number.NEGATIVE_INFINITY;
   let pending: Promise<void> | null = null;
-  const sync = async (): Promise<void> => {
+  let log: (message: string, fields: Record<string, unknown>) => void = () => {};
+  const sync = async (store: Repo): Promise<void> => {
     try {
       await provider.refreshAccounts();
       const current = provider.listAccounts();
       for (const [index, account] of current.entries()) await store.upsertAccount(account, index);
       // An account disabled or removed in Mail leaves the list too. A failed read above keeps the list as it was.
-      for (const stored of await listStored()) {
+      for (const stored of await store.storedAccounts()) {
         if (!current.some((account) => account.id === stored.id)) await store.disconnectAccount(stored.id);
       }
       checkedAt = now();
@@ -77,26 +76,34 @@ export async function openAppleMailBridge(options: BridgeOptions): Promise<Bridg
       throw error;
     }
   };
-  // Every tool reads the account list from the store first, so that is where Mail is asked again. The first ask can
-  // wait on macOS's Automation prompt, or find Mail closed: the bridge stays up, and the next call tries again. With no
+  const ask = (store: Repo): Promise<void> => {
+    if (!pending) {
+      pending = sync(store).finally(() => { pending = null; });
+      // Handled here so a background ask that nobody awaits never crashes the process; callers still see the error.
+      pending.catch(() => undefined);
+    }
+    return pending;
+  };
+  // Every tool reads the account list through the store, so that is where Mail is asked again. The first ask can wait
+  // on macOS's Automation prompt, or find Mail closed: the bridge stays up, and the next call tries again. With no
   // accounts known yet, Mail's own error (such as "Allow this app to control Mail…") is what the caller sees.
-  store.listAccounts = async () => {
-    const known = await listStored();
-    if (known.length > 0 && now() - checkedAt < ACCOUNTS_TTL_MS) return known;
-    pending ??= sync().finally(() => { pending = null; });
+  const beforeAccounts = async (store: Repo): Promise<void> => {
+    const known = await store.storedAccounts();
+    if (known.length > 0 && now() - checkedAt < ACCOUNTS_TTL_MS) return;
     try {
-      await pending;
+      await ask(store);
     } catch (error) {
       if (known.length === 0) throw error;
-      runtime.logger.info("apple mail accounts not refreshed", { reason: error instanceof Error ? error.message : "unknown" });
+      log("apple mail accounts not refreshed", { reason: error instanceof Error ? error.message : "unknown" });
     }
-    return listStored();
   };
-  try {
-    await sync();
-    runtime.logger.info("apple mail bridge ready", { accounts: provider.listAccounts().length });
-  } catch (error) {
-    runtime.logger.info("apple mail bridge started before Mail answered", { reason: error instanceof Error ? error.message : "unknown" });
-  }
+  const runtime = await buildRuntime(env, { provider, beforeAccounts, ...(options.logSink ? { logSink: options.logSink } : {}) });
+  log = (message, fields) => runtime.logger.info(message, fields);
+  // Start asking Mail now, without waiting: the caller connects its transport at once, so Claude Desktop sees the
+  // server answer while macOS may still be asking whether the bridge can control Mail. The first call waits for it.
+  void ask(runtime.store).then(
+    () => runtime.logger.info("apple mail bridge ready", { accounts: provider.listAccounts().length }),
+    (error: unknown) => runtime.logger.info("apple mail bridge started before Mail answered", { reason: error instanceof Error ? error.message : "unknown" }),
+  );
   return { runtime, provider, close: () => runtime.close() };
 }
