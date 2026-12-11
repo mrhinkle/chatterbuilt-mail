@@ -1096,13 +1096,17 @@ export class AppleMailProvider implements MailProvider {
     }
     const base = baseSubject(subject);
     if (base) {
-      // Mail matches the base anywhere, even inside a word ("Hi" finds "This week"). Keep candidates that hold it as
-      // a whole phrase, so a reply whose subject grew ("Re: Project (updated)") still has its headers read, and the
-      // thread id check below decides. A candidate without a subject is kept too.
+      // Mail matches the base anywhere, even inside a word ("Hi" finds "This week"). Every candidate that holds it as
+      // a whole phrase has its headers read ("Re: Project (updated)" for "Project"), and the thread id check below
+      // decides. The rest are read too while they fit in one header run; past that, a short subject would mean
+      // thousands of reads per click, so they are left out. A candidate without a subject counts as a phrase match.
       const norm = (value: string) => value.replace(/\s+/g, " ").toLowerCase();
       const phrase = new RegExp(`(?<![\\p{L}\\p{N}])${norm(base).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u");
       const found = await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since);
-      appendAll(refs, found.filter((item) => item.subject === undefined || phrase.test(norm(item.subject))).map((item) => ({ path: item.path, id: item.id })));
+      const near = found.filter((item) => item.subject !== undefined && !phrase.test(norm(item.subject)));
+      const skip = new Set(near.length <= HEADER_CAP ? [] : near);
+      const keep = found.filter((item) => !skip.has(item));
+      appendAll(refs, keep.map((item) => ({ path: item.path, id: item.id })));
     }
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];

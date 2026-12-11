@@ -948,7 +948,7 @@ describe("Apple Mail provider: fifth review", () => {
     const { app, provider } = await ready();
     app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Hi", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<hi1@x.example>" }, "Hello"));
     app.add("iCloud", "INBOX", mail({ From: "Mark <mark@icloud.example>", To: "ana@x.example", Subject: "RE: hi", Date: "Fri, 04 Dec 2026 10:00:00 +0000", "Message-ID": "<hi2@x.example>", "In-Reply-To": "<hi1@x.example>", References: "<hi1@x.example>" }, "Hey"));
-    for (let i = 0; i < 40; i += 1) app.add("iCloud", "INBOX", mail({ From: "News <n@x.example>", To: "mark@icloud.example", Subject: `This week ${i}`, Date: "Sat, 05 Dec 2026 09:00:00 +0000", "Message-ID": `<n${i}@x.example>` }, "x"));
+    for (let i = 0; i < 320; i += 1) app.add("iCloud", "INBOX", mail({ From: "News <n@x.example>", To: "mark@icloud.example", Subject: `This week ${i}`, Date: "Sat, 05 Dec 2026 09:00:00 +0000", "Message-ID": `<n${i}@x.example>` }, "x"));
     const peeked = () => app.calls.filter((call) => call.op === "peek").flatMap((call) => (call.args.refs as Array<{ ids: number[] }>).flatMap((ref) => ref.ids)).length;
     const before = peeked();
     const thread = await provider.getThread(ACCT, scopedId(ACCT, imapThreadId(ACCT, "", "", "<hi1@x.example>", "")));
@@ -1028,6 +1028,14 @@ describe("Apple Mail provider: sixth review", () => {
     const provider = new AppleMailProvider({ runner, drafts: new DraftBook(), now: () => NOW });
     await provider.refreshAccounts();
     expect((await provider.searchPage(ACCT, "-filename:pdf", 25, undefined, "summary")).hits).toHaveLength(0);
+  });
+
+  it("still reads a few near-miss subjects, so a rewritten reply that references the root is found", async () => {
+    const { app, provider } = await ready();
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Project", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<q1@x.example>" }, "Plan attached."));
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Projector sale", Date: "Fri, 04 Dec 2026 11:00:00 +0000", "Message-ID": "<q2@x.example>", "In-Reply-To": "<q1@x.example>", References: "<q1@x.example>" }, "Changed the subject."));
+    const thread = await provider.getThread(ACCT, scopedId(ACCT, imapThreadId(ACCT, "", "", "<q1@x.example>", "")));
+    expect(thread?.messages.map((m) => m.subject)).toEqual(["Project", "Projector sale"]);
   });
 
   it("keeps a reply whose subject grew, when nothing was listed first", async () => {
