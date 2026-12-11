@@ -469,7 +469,8 @@ export function splitAddresses(value: string): string[] {
   return out.map((item) => item.trim()).filter(Boolean);
 }
 
-const BARE_ADDRESS = /^[^\s<>@",;]+@[^\s<>@",;]+$/;
+/** One local part, one @, one domain: no spaces, control characters, brackets, quotes, commas or semicolons. */
+const BARE_ADDRESS = /^[^\s\u0000-\u001f\u007f<>@",;]+@[^\s\u0000-\u001f\u007f<>@",;]+$/;
 
 /** One mailbox as address and display name. Folded or tabbed names become one line. A bad address is refused. */
 export function parseMailbox(value: string): { address: string; name: string } {

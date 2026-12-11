@@ -512,8 +512,13 @@ describe("osascript runner", () => {
     const started = Date.now();
     expect(() => recipientLines(["<".repeat(50_000) + "a@example.com"])).toThrow("doesn't look right");
     expect(Date.now() - started).toBeLessThan(500);
-    const runner = osascriptRunner(dir(), async () => "sent");
+    expect(() => recipientLines(["alice\u0001@example.com"])).toThrow("doesn't look right");
+    expect(() => recipientLines(["Alice <alice@exa\u007fmple.com>"])).toThrow("doesn't look right");
+    let ran = 0;
+    const runner = osascriptRunner(dir(), async () => { ran += 1; return "sent"; });
     await expect(runner.compose({ mode: "send", account: "UUID-1", from: "", subject: "x", body: "y", to: ["nope"], cc: [], bcc: [] })).rejects.toThrow("doesn't look right");
+    await expect(runner.compose({ mode: "send", account: "UUID-1", from: "", subject: "x", body: "y", to: ["alice\u0001@example.com"], cc: [], bcc: [] })).rejects.toThrow("doesn't look right");
+    expect(ran).toBe(0);
   });
 
   it("retries a read that ran out of time, and never a write", async () => {
