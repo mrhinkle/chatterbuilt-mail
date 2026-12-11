@@ -39,11 +39,11 @@ const TEXT_BODY_CAP = 40;
 /** Newest candidates per mailbox searched for a filename. Each one costs a full source read. */
 const FILENAME_CAP = 100;
 /**
- * When a thread is rebuilt from its subject and the root's date is known, every message with that subject received
- * since then is a candidate, read in runs of HEADER_CAP, so no reply is missed. Without the root (it was deleted),
- * the subject alone could match thousands of unrelated messages, so only the newest 200 per mailbox are read.
+ * A thread is rebuilt from its subject with no fixed limit, so no reply is missed. With the root's date known, only
+ * mail received since then is a candidate. Without it (the root was deleted) every message with that subject is,
+ * which is slower but rare. Headers are read in runs of HEADER_CAP either way.
  */
-const THREAD_MATCH_UNDATED = 200;
+const ALL_CANDIDATES = Number.MAX_SAFE_INTEGER;
 /** Replies can carry a slightly earlier date than the root when clocks differ. */
 const THREAD_SKEW_MS = 2 * 86_400_000;
 const PEEK_CHUNK = 100;
@@ -1029,7 +1029,7 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     const base = baseSubject(subject);
-    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, since ? Number.MAX_SAFE_INTEGER : THREAD_MATCH_UNDATED, since));
+    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since));
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);

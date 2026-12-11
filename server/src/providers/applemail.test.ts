@@ -588,6 +588,31 @@ describe("Apple Mail provider: review fixes", () => {
     expect(Math.max(...runs)).toBeLessThanOrEqual(300);
   });
 
+  it("finds every reply when the thread's first message is gone, past any fixed limit", async () => {
+    const { app, ids } = await ready();
+    app.box("iCloud", "INBOX").messages.splice(app.box("iCloud", "INBOX").messages.findIndex((m) => m.id === ids.dana1), 1);
+    for (let i = 0; i < 250; i += 1) {
+      app.add("iCloud", "INBOX", mail({
+        From: "Dana Ruiz <dana@acme.example>",
+        To: "mark@icloud.example",
+        Subject: "Re: Sponsorship for the spring summit",
+        Date: new Date(Date.UTC(2026, 11, 5, 0, 0, i)).toUTCString(),
+        "Message-ID": `<g${i}@acme.example>`,
+        "In-Reply-To": "<A1@acme.example>",
+        References: "<A1@acme.example>",
+      }, `Reply ${i}`));
+    }
+    // Plenty of unrelated mail with the same subject, so a cut would drop real replies.
+    for (let i = 0; i < 50; i += 1) app.add("iCloud", "INBOX", mail({ From: "Other <o@x.example>", To: "mark@icloud.example", Subject: "Sponsorship for the spring summit", Date: new Date(Date.UTC(2026, 11, 6, 0, 0, i)).toUTCString(), "Message-ID": `<u${i}@x.example>` }, "x"));
+    const fresh = new AppleMailProvider({ runner: app, now: () => NOW });
+    await fresh.refreshAccounts();
+    // The page lists the inbox first, which is where the thread's subject comes from when its root is gone.
+    await fresh.searchPage(ACCT, "", 60, undefined, "full");
+    await fresh.unlabelThread(ACCT, THREAD, ["UNREAD"]);
+    expect(app.box("iCloud", "INBOX").messages.filter((m) => /Reply \d+/.test(m.raw) && !m.read)).toHaveLength(0);
+    expect(app.calls.find((call) => call.op === "findSubject")?.args.since).toBeUndefined();
+  });
+
   it("opens a thread that is only in Trash, and leaves deleted copies out of a live thread", async () => {
     const { app, provider } = await ready();
     const gone = mail({ From: "Old <old@x.example>", To: "mark@icloud.example", Subject: "Old news", Date: "Mon, 30 Nov 2026 08:00:00 +0000", "Message-ID": "<gone@x.example>" }, "Bye.");
