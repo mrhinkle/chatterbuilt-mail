@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openAppleMailBridge } from "../applemail/bridge.js";
 import { ToolError } from "../errors.js";
-import { AppleMailProvider, DraftBook, appleMailAccountId, baseSubject, evaluate } from "./applemail.js";
+import { AppleMailProvider, DraftBook, appleMailAccountId, baseSubject, evaluate, scopedId } from "./applemail.js";
 import { FakeMailApp, type FakeAccount } from "./applemail-fake.js";
 import { mailError, osascriptRunner, recipientLines } from "./applemail-script.js";
 import { imapMessageId, imapThreadId } from "./imap-identity.js";
@@ -99,8 +99,8 @@ function world(): { app: FakeMailApp; provider: AppleMailProvider; ids: Record<s
   return { app, provider, ids };
 }
 
-const THREAD = imapThreadId(ACCT, "", "", "<a1@acme.example>", "");
-const msgId = (header: string) => imapMessageId(ACCT, header, "");
+const THREAD = scopedId(ACCT, imapThreadId(ACCT, "", "", "<a1@acme.example>", ""));
+const msgId = (header: string) => scopedId(ACCT, imapMessageId(ACCT, header, ""));
 
 async function ready() {
   const w = world();
@@ -737,5 +737,27 @@ describe("Apple Mail bridge: Mail not ready", () => {
       await bridge.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Apple Mail provider: ids per account", () => {
+  it("gives the same email in two Mail accounts two ids, and still opens an id without the suffix", async () => {
+    const other = "0BEEF000-1111-2222-3333-444455556666";
+    const app = new FakeMailApp([
+      { uuid: UUID, name: "iCloud", emails: ["mark@icloud.example"], enabled: true, boxes: [{ path: "INBOX", role: "INBOX", messages: [] }] },
+      { uuid: other, name: "Work", emails: ["mark@work.example"], enabled: true, boxes: [{ path: "INBOX", role: "INBOX", messages: [] }] },
+    ]);
+    app.add("iCloud", "INBOX", WEEKLY);
+    app.add("Work", "INBOX", WEEKLY);
+    const provider = new AppleMailProvider({ runner: app, now: () => NOW });
+    await provider.refreshAccounts();
+    const a = (await provider.searchPage(ACCT, "", 25, undefined, "summary")).hits[0]?.id ?? "";
+    const b = (await provider.searchPage(appleMailAccountId(other), "", 25, undefined, "summary")).hits[0]?.id ?? "";
+    expect(a).toMatch(/\.f4ae755a1111$/);
+    expect(b).toMatch(/\.0beef0001111$/);
+    expect(a).not.toBe(b);
+    expect((await provider.getThread(ACCT, a.replace(/\.[0-9a-f]{12}$/, "")))?.id).toBe(a);
+    // Another account's id doesn't open here.
+    expect(await provider.getThread(ACCT, b)).toBeNull();
   });
 });

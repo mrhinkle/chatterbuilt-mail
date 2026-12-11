@@ -82,6 +82,22 @@ export function appleMailAccountId(uuid: string): string {
   return `applemail_${uuid.replace(/[^0-9a-f]/gi, "").slice(0, 12).toLowerCase()}`;
 }
 
+const SCOPE = /\.[0-9a-f]{12}$/;
+
+/**
+ * A message or thread id as the bridge hands it out: the IMAP-style id, a dot, and the account's 12 hex digits. The
+ * same email in two Mail accounts (one Message-ID) then has two ids, so All inboxes can never confuse the two.
+ */
+export function scopedId(accountId: string, localId: string): string {
+  if (!localId || SCOPE.test(localId)) return localId;
+  return `${localId}.${accountId.replace(/^applemail_/, "")}`;
+}
+
+/** The IMAP-style id inside a scoped one. An id without the suffix is taken as it is. */
+export function unscopedId(id: string): string {
+  return id.replace(SCOPE, "");
+}
+
 interface Box {
   path: string;
   display: string;
@@ -491,8 +507,9 @@ export class AppleMailProvider implements MailProvider {
     return [];
   }
 
-  async getThread(accountId: string, threadId: string): Promise<MailThread | null> {
+  async getThread(accountId: string, wanted: string): Promise<MailThread | null> {
     const account = this.account(accountId);
+    const threadId = scopedId(account.id, wanted);
     const copies = await this.threadCopies(account, threadId);
     if (copies.length === 0) return null;
     const byMessage = new Map<string, Copy[]>();
@@ -509,8 +526,9 @@ export class AppleMailProvider implements MailProvider {
     return { id: threadId, snippet: newest.snippet, messageCount: messages.length, viewUrl: newest.viewUrl, historyId: null, messages };
   }
 
-  async getMessageRaw(accountId: string, messageId: string): Promise<{ id: string; raw: string } | null> {
+  async getMessageRaw(accountId: string, wanted: string): Promise<{ id: string; raw: string } | null> {
     const account = this.account(accountId);
+    const messageId = scopedId(account.id, wanted);
     const copies = await this.messageCopies(account, messageId);
     const first = copies[0];
     if (!first) return null;
@@ -930,6 +948,8 @@ export class AppleMailProvider implements MailProvider {
     const parsed = await parseMime(Buffer.from(`${headers}\r\n\r\n`, "utf8"));
     const labels = labelIdsFor(mapped(box), flagsOf(peek.read, peek.flagged));
     const { message, messageIdHeader } = interpretParsed(account.id, parsed, Buffer.alloc(0), labels, peek.date, `am:${box.path}:${peek.id}`);
+    message.id = scopedId(account.id, message.id);
+    message.threadId = scopedId(account.id, message.threadId);
     message.raw = null;
     message.plaintextBody = null;
     message.htmlBody = null;
@@ -975,12 +995,13 @@ export class AppleMailProvider implements MailProvider {
    * root's date on. Trash and Spam count only for a thread that is nowhere else, so a thread found with in:trash
    * still opens, and archiving a live thread never touches its deleted copies.
    */
-  private async threadCopies(account: AppleMailAccount, threadId: string): Promise<Copy[]> {
+  private async threadCopies(account: AppleMailAccount, wanted: string): Promise<Copy[]> {
+    const threadId = scopedId(account.id, wanted);
     const layout = await this.layout(account);
     const boxes = layout.boxes;
     const paths = boxes.map((box) => box.path);
     const refs: Array<{ path: string; id: number }> = [...(this.located.get(threadId) ?? [])];
-    const root = rfcFromThreadId(threadId);
+    const root = rfcFromThreadId(unscopedId(threadId));
     let subject = this.subjects.get(threadId) ?? "";
     let since: string | undefined;
     if (root) {
@@ -1012,9 +1033,10 @@ export class AppleMailProvider implements MailProvider {
     return copies.some((copy) => !binned(copy)) ? copies.filter((copy) => !binned(copy)) : copies;
   }
 
-  private async messageCopies(account: AppleMailAccount, messageId: string): Promise<Copy[]> {
+  private async messageCopies(account: AppleMailAccount, wanted: string): Promise<Copy[]> {
+    const messageId = scopedId(account.id, wanted);
     const cached = this.located.get(messageId) ?? [];
-    const rfc = rfcFromMessageId(messageId);
+    const rfc = rfcFromMessageId(unscopedId(messageId));
     if (cached.length > 0) {
       const copies = await this.copiesAt(account, messageId, cached);
       // A move since the list loaded leaves the remembered place empty. Look the message up again.
@@ -1058,6 +1080,8 @@ export class AppleMailProvider implements MailProvider {
       const parsed = await parseMime(raw);
       const labels = [...new Set(group.flatMap((copy) => copy.message.labelIds))];
       const { message, messageIdHeader } = interpretParsed(account.id, parsed, raw, labels, first.message.date, `am:${first.box.path}:${first.id}`);
+      message.id = scopedId(account.id, message.id);
+      message.threadId = scopedId(account.id, message.threadId);
       message.raw = raw.toString("base64url");
       message.viewUrl = mailUrl(messageIdHeader);
       if (!message.plaintextBody && message.htmlBody) message.plaintextBody = stripHtml(message.htmlBody);
@@ -1237,6 +1261,6 @@ export class AppleMailProvider implements MailProvider {
 
 /** The normalized Message-ID inside a local message id, for tests and the bridge's own checks. */
 export function messageIdHeaderOf(localId: string): string | null {
-  const rfc = rfcFromMessageId(localId);
+  const rfc = rfcFromMessageId(unscopedId(localId));
   return rfc ? normalizeMessageId(rfc) : null;
 }

@@ -16,7 +16,8 @@ const OUT = path.resolve(outArg);
 const serverDir = path.resolve(__dirname, '../../server');
 const HOST = 'host:chatterbuilt-apple-mail';
 const ACCT = 'applemail_d3e0a11c1ce0';
-const KILN = 't' + Buffer.from('k1@kilnstudio.example').toString('base64url');
+// Bridge ids carry the account: the IMAP-style id, a dot, and the account's 12 hex digits.
+const KILN = 't' + Buffer.from('k1@kilnstudio.example').toString('base64url') + '.' + ACCT.replace(/^applemail_/, '');
 mkdirSync(OUT, { recursive: true });
 
 let child = null;
