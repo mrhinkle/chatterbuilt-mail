@@ -433,7 +433,8 @@ export class AppleMailProvider implements MailProvider {
   private readonly accounts = new Map<string, AppleMailAccount>();
   private readonly layouts = new Map<string, Layout>();
   /** threadId → subject seen in a list, so opening the thread doesn't have to guess it. */
-  private readonly subjects = new Map<string, string>();
+  /** A thread's subject for the subject search. The root's own subject wins over any reply's. */
+  private readonly subjects = new Map<string, { subject: string; root: boolean }>();
   /** Local id → where Mail keeps it. Fills from every list and lets a hash id open in this session. */
   private readonly located = new Map<string, Array<{ path: string; id: number }>>();
   /** Mail message → thread id, from every list, so a later page can leave out threads an earlier page showed. */
@@ -1039,7 +1040,10 @@ export class AppleMailProvider implements MailProvider {
     message.viewUrl = mailUrl(messageIdHeader);
     this.remember(message.id, box.path, peek.id);
     this.remember(message.threadId, box.path, peek.id);
-    if (message.subject) this.noteSubject(message.threadId, message.subject);
+    if (message.subject) {
+      const root = rfcFromThreadId(unscopedId(message.threadId));
+      this.noteSubject(message.threadId, message.subject, !!root && normalizeMessageId(root) === normalizeMessageId(messageIdHeader));
+    }
     return { message, messageIdHeader };
   }
 
@@ -1061,9 +1065,12 @@ export class AppleMailProvider implements MailProvider {
     }
   }
 
-  private noteSubject(threadId: string, subject: string): void {
+  /** A reply's subject only fills a gap; the root's replaces whatever was there, so a rewritten reply can't. */
+  private noteSubject(threadId: string, subject: string, root: boolean): void {
+    const had = this.subjects.get(threadId);
+    if (had && (had.root || !root)) return;
     this.subjects.delete(threadId);
-    this.subjects.set(threadId, subject);
+    this.subjects.set(threadId, { subject, root });
     if (this.subjects.size > SUBJECT_MEMORY) {
       const first = this.subjects.keys().next().value;
       if (first !== undefined) this.subjects.delete(first);
@@ -1082,19 +1089,21 @@ export class AppleMailProvider implements MailProvider {
     const paths = boxes.map((box) => box.path);
     const refs: Array<{ path: string; id: number }> = [...(this.located.get(threadId) ?? [])];
     const root = rfcFromThreadId(unscopedId(threadId));
-    let subject = this.subjects.get(threadId) ?? "";
+    const remembered = this.subjects.get(threadId);
+    let subject = remembered?.subject ?? "";
     let since: string | undefined;
     if (root) {
       const found = await this.runner.findByMessageId(account.uuid, paths, [root]);
       refs.push(...found);
       const dates = found.map((item) => Date.parse(item.date ?? "")).filter((value) => !Number.isNaN(value));
       if (dates.length > 0) since = new Date(Math.min(...dates) - THREAD_SKEW_MS).toISOString();
-      if (!subject && refs.length > 0) {
-        // Mail searches its decoded subjects, so decode the header (RFC 2047) the way a listed row is.
-        const first = refs[0] as { path: string; id: number };
+      const first = found[0];
+      if (first && !remembered?.root) {
+        // Search by the root's own subject, decoded (RFC 2047) the way a listed row is. A remembered reply subject
+        // ("Projector sale") would miss later replies that kept the original one.
         const peek = (await this.peekMany(account, [first], 0)).get(key(first.path, first.id));
         const box = boxes.find((item) => item.path === first.path);
-        if (peek && box) subject = (await this.summarize(account, box, peek)).message.subject;
+        if (peek && box) subject = (await this.summarize(account, box, peek)).message.subject || subject;
       }
     }
     const base = baseSubject(subject);

@@ -1046,6 +1046,19 @@ describe("Apple Mail provider: sixth review", () => {
     expect(app.box("iCloud", "Deleted Messages").messages.filter((m) => /Sponsorship/.test(m.raw)).length).toBeGreaterThanOrEqual(2);
   });
 
+  it("keeps searching by the root's subject after a rewritten reply, so a later reply is found and archived", async () => {
+    const { app, provider } = await ready();
+    const add = (id: string, subject: string, hour: number, refs?: string) => app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: subject, Date: `Fri, 04 Dec 2026 ${hour}:00:00 +0000`, "Message-ID": `<${id}@x.example>`, ...(refs ? { "In-Reply-To": refs, References: refs } : {}) }, "x"));
+    add("r1", "Project", 9);
+    add("r2", "Projector sale", 10, "<r1@x.example>");
+    const thread = scopedId(ACCT, imapThreadId(ACCT, "", "", "<r1@x.example>", ""));
+    expect((await provider.getThread(ACCT, thread))?.messages).toHaveLength(2);
+    add("r3", "Re: Project", 11, "<r1@x.example>");
+    expect((await provider.getThread(ACCT, thread))?.messages.map((m) => m.subject)).toEqual(["Project", "Projector sale", "Re: Project"]);
+    await provider.unlabelThread(ACCT, thread, ["INBOX"]);
+    expect(app.box("iCloud", "INBOX").messages.filter((m) => /@x\.example>/.test(m.raw) && /<r\d@/.test(m.raw))).toHaveLength(0);
+  });
+
   it("keeps a reply whose subject grew, when nothing was listed first", async () => {
     const { app, provider } = await ready();
     app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Project", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<p1@x.example>" }, "Plan attached."));
