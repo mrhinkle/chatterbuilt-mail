@@ -54,3 +54,7 @@ The smoke script starts `npm run dev` with the demo provider, then runs MCP `ini
 ## License
 
 GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](LICENSE). If you run a changed copy of this server for other people over a network, the AGPL asks you to offer them its source. The copyright holder also offers a commercial license. The rest of the repo (the page, skills and docs) is Apache-2.0.
+
+## Apple Mail bridge
+
+`npm run applemail` (after `npm run build`) serves these tools over stdio for Claude Desktop on a Mac, with Mail.app as the only provider. Mail stays in Mail; the store is in memory. Setup and limits are in `docs/apple-mail.md`, and the contract in `CONTRACT.md` under **Apple Mail**. `npm run applemail:demo` serves the same bridge over local HTTP with made-up mail for the page suite.

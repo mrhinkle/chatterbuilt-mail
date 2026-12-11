@@ -14,6 +14,8 @@
 - **The sweep's unsubscribe email goes from the right account.** In All inboxes it was sent from the account of whichever thread was open, or the first account when none was, so it could come from (and show the sender) an address that never got their mail. It now goes from the account the sender's mail is in.
 
 ### Added
+- **Apple Mail, through a bridge on your Mac.** iCloud and any other account in Mail can sit next to Gmail in All inboxes. Claude Desktop runs the bridge (`server/src/applemail`), which serves the hosted server's tools over stdio and asks Mail through AppleScript, so there's no server to deploy and no app password. Reading, search, threads, folders as labels, archive, snooze, star, drafts, send, reply and forward work. Replies go out as new messages with the right people and the quote, because Mail's scripting can't fill in a reply's body; outgoing attachments, filters and HTML aren't available yet. In a browser or on a phone the page leaves Apple Mail out and says why. See `docs/apple-mail.md`.
+- **One account can use its own server.** `CONFIG.gmail.accounts[].server` sends that account's calls to another server with the hosted tool names, whichever `via` the rest of the copy uses. Its errors name the account's kind (Apple Mail, Outlook, your mail server), and the page asks each server what its accounts can do.
 - **A context source can set `maxChars`.** Trimmed JSON sent into the brief is still cut at 3,500 characters. A smaller `maxChars` cuts that one source sooner. Leave it unset and the cap stays 3,500.
 
 ### Changed

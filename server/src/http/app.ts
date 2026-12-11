@@ -14,7 +14,7 @@ import { MailAuth, wwwAuthenticate } from "../auth/service.js";
 import { AuthStore } from "../auth/store.js";
 import { isIanaZone, loadConfig, productionNeedsOwner, type Config, type Env } from "../config.js";
 import { Logger, stdoutSink } from "../log.js";
-import { createToolRegistry } from "../mcp/register.js";
+import { createToolRegistry, type ToolRegistry } from "../mcp/register.js";
 import { FakeProvider } from "../providers/fake.js";
 import { makeProvider } from "../providers/index.js";
 import type { ImapHooks } from "../providers/imap-hooks.js";
@@ -39,6 +39,8 @@ export interface Runtime {
   logger: Logger;
   provider: MailProvider;
   store: Repo;
+  /** The MCP tools, for a transport other than HTTP (the Apple Mail bridge's stdio). */
+  registry: ToolRegistry;
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   close(): Promise<void>;
 }
@@ -198,6 +200,7 @@ export async function buildRuntime(env: Env = process.env, options: ServerOption
     logger,
     provider,
     store,
+    registry,
     handle: async (req, res) => {
       const path = requestPath(req);
       if (await auth.handle(req, res, path)) return;

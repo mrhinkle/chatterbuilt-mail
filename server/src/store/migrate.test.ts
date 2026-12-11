@@ -53,10 +53,10 @@ describe("migrate", () => {
     const sql = await openSql(config);
     try {
       const started = Date.now();
-      expect(await migrate(sql)).toEqual(["001_init.sql", "002_draft_threading.sql", "003_sync_jobs.sql", "004_job_lease.sql", "005_auth.sql", "006_code_family.sql", "007_sample_limits.sql", "008_account_kinds.sql", "009_imap.sql", "010_microsoft.sql", "011_setup.sql"]);
+      expect(await migrate(sql)).toEqual(["001_init.sql", "002_draft_threading.sql", "003_sync_jobs.sql", "004_job_lease.sql", "005_auth.sql", "006_code_family.sql", "007_sample_limits.sql", "008_account_kinds.sql", "009_imap.sql", "010_microsoft.sql", "011_setup.sql", "012_applemail.sql"]);
       const finished = Date.now();
       const stamps = await sql.query<{ applied_at: string }>("SELECT applied_at FROM schema_migrations ORDER BY version");
-      expect(stamps.rows).toHaveLength(11);
+      expect(stamps.rows).toHaveLength(12);
       for (const row of stamps.rows) {
         expect(row.applied_at).not.toBe("2026-11-04T15:00:00.000Z");
         const at = Date.parse(row.applied_at);
@@ -77,7 +77,7 @@ describe("migrate", () => {
       const count = await sql.query<{ n: number }>("SELECT count(*)::int AS n FROM accounts");
       expect(Number(count.rows[0]?.n)).toBe(1);
       const versions = await sql.query<{ n: number }>("SELECT count(*)::int AS n FROM schema_migrations");
-      expect(Number(versions.rows[0]?.n)).toBe(11);
+      expect(Number(versions.rows[0]?.n)).toBe(12);
       await sql.query(
         "INSERT INTO accounts (id, email, label, kind, position, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
         ["ms_work", "a@contoso.example", "Contoso", "microsoft", 1, "2026-11-04T15:00:00.000Z"],
@@ -86,8 +86,12 @@ describe("migrate", () => {
         "INSERT INTO accounts (id, email, label, kind, position, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
         ["bad_kind", "a@example.com", "Bad", "exchange", 2, "2026-11-04T15:00:00.000Z"],
       )).rejects.toThrow();
+      await sql.query(
+        "INSERT INTO accounts (id, email, label, kind, position, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        ["applemail_f4ae755a21e9", "a@icloud.example", "iCloud", "applemail", 3, "2026-11-04T15:00:00.000Z"],
+      );
       const kinds = await sql.query<{ kind: string }>("SELECT kind FROM accounts ORDER BY position, id");
-      expect(kinds.rows.map((row) => row.kind)).toEqual(["gmail", "microsoft"]);
+      expect(kinds.rows.map((row) => row.kind)).toEqual(["gmail", "microsoft", "applemail"]);
     } finally {
       await sql.close();
     }
@@ -168,11 +172,11 @@ describe("migrate", () => {
     };
     try {
       const started = Date.now();
-      expect(await migrate(wrapped)).toEqual(["001_init.sql", "002_draft_threading.sql", "003_sync_jobs.sql", "004_job_lease.sql", "005_auth.sql", "006_code_family.sql", "007_sample_limits.sql", "008_account_kinds.sql", "009_imap.sql", "010_microsoft.sql", "011_setup.sql"]);
+      expect(await migrate(wrapped)).toEqual(["001_init.sql", "002_draft_threading.sql", "003_sync_jobs.sql", "004_job_lease.sql", "005_auth.sql", "006_code_family.sql", "007_sample_limits.sql", "008_account_kinds.sql", "009_imap.sql", "010_microsoft.sql", "011_setup.sql", "012_applemail.sql"]);
       const finished = Date.now();
       expect(lines.join("")).toContain("migrate: pg_advisory_lock is unsupported on this database; continuing without it");
       const stamps = await sql.query<{ applied_at: string }>("SELECT applied_at FROM schema_migrations");
-      expect(stamps.rows.length).toBe(11);
+      expect(stamps.rows.length).toBe(12);
       for (const row of stamps.rows) {
         const at = Date.parse(row.applied_at);
         expect(at).toBeGreaterThanOrEqual(started - 2000);

@@ -1,4 +1,4 @@
-export type AccountKind = "gmail" | "imap" | "microsoft";
+export type AccountKind = "gmail" | "imap" | "microsoft" | "applemail";
 
 export interface AccountRecord {
   id: string;
@@ -181,7 +181,7 @@ export interface FilterRecord {
 }
 
 export interface MailProvider {
-  readonly kind: "fake" | "gmail" | "imap" | "microsoft" | "live";
+  readonly kind: "fake" | "gmail" | "imap" | "microsoft" | "applemail" | "live";
   listAccounts(): AccountRecord[];
   /**
    * One page of search hits. The provider applies pageSize. Direct mode uses this

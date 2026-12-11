@@ -4,10 +4,11 @@ export interface AccountCapabilities {
   labels: "labels" | "folders";
 }
 
-const TABLE: Record<"gmail" | "imap" | "microsoft", AccountCapabilities> = {
+const TABLE: Record<"gmail" | "imap" | "microsoft" | "applemail", AccountCapabilities> = {
   gmail: { filters: true, sendAs: true, labels: "labels" },
   imap: { filters: false, sendAs: true, labels: "folders" },
   microsoft: { filters: true, sendAs: true, labels: "labels" },
+  applemail: { filters: false, sendAs: true, labels: "folders" },
 };
 
 /**
@@ -15,8 +16,8 @@ const TABLE: Record<"gmail" | "imap" | "microsoft", AccountCapabilities> = {
  * which is the kind stored on the account.
  */
 export function capabilitiesFor(
-  kind: "gmail" | "imap" | "microsoft" | "fake",
-  pretend?: "gmail" | "imap" | "microsoft",
+  kind: "gmail" | "imap" | "microsoft" | "applemail" | "fake",
+  pretend?: "gmail" | "imap" | "microsoft" | "applemail",
 ): AccountCapabilities {
   const key = kind === "fake" ? pretend : kind;
   const row = key ? TABLE[key] : undefined;

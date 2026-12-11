@@ -121,7 +121,7 @@ export class Repo {
       id: string;
       email: string;
       label: string;
-      kind: "gmail" | "imap" | "microsoft";
+      kind: "gmail" | "imap" | "microsoft" | "applemail";
       color: string | null;
     }>("SELECT id, email, label, kind, color FROM accounts ORDER BY position, id");
     return result.rows.map((row) => ({
