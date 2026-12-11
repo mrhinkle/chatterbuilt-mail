@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openAppleMailBridge } from "../applemail/bridge.js";
 import { ToolError } from "../errors.js";
 import { AppleMailProvider, DraftBook, appleMailAccountId, baseSubject, evaluate, scopedId } from "./applemail.js";
@@ -841,6 +841,53 @@ describe("Apple Mail provider: third review", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Apple Mail provider: fourth review", () => {
+  it("sends a draft even when the draft book's folder can't be written or tidied", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cbm-book-"));
+    try {
+      // A file where the folder should be: the write fails, and so does removing the temp copy.
+      const plain = join(dir, "plain");
+      writeFileSync(plain, "x");
+      const { app } = await ready();
+      const provider = new AppleMailProvider({ runner: app, drafts: new DraftBook(join(plain, "drafts.json")), now: () => NOW });
+      await provider.refreshAccounts();
+      const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Hi", body: "One" });
+      await expect(provider.updateDraft(ACCT, draft.id, { to: [], cc: [], bcc: [], subject: "", body: "Two" })).rejects.toThrow("wasn't changed");
+      await provider.sendMessage(ACCT, { draftId: draft.id, to: [], cc: [], bcc: [], subject: "", body: "" });
+      expect(app.composed.filter((c) => c.mode === "send")).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a thread whose subject matches more messages than a call can take as arguments", async () => {
+    const { app, provider } = await ready();
+    const real = app.findBySubject.bind(app);
+    vi.spyOn(app, "findBySubject").mockImplementation(async (...args) => {
+      const found = await real(...args);
+      return found.length > 0 ? Array.from({ length: 200_000 }, () => found[0]!) : found;
+    });
+    const thread = await provider.getThread(ACCT, THREAD);
+    expect(thread?.messages.map((m) => m.subject)).toContain("Re: Sponsorship for the spring summit");
+  });
+
+  it("searches a mailbox with more matches than a call can take as arguments", async () => {
+    const { app, provider } = await ready();
+    const real = app.scan.bind(app);
+    vi.spyOn(app, "scan").mockImplementation(async (...args) => {
+      const scans = await real(...args);
+      return scans.map((scan) => scan.path !== "INBOX" || scan.ids.length === 0 ? scan : {
+        ...scan,
+        ids: Array.from({ length: 200_000 }, () => scan.ids[0]!),
+        date: Array.from({ length: 200_000 }, () => scan.date[0]!),
+      });
+    });
+    const page = await provider.searchPage(ACCT, "in:inbox", 1, undefined, "summary");
+    expect(page.hits).toHaveLength(1);
+    expect(page.resultCountEstimate).toBe(200_000);
   });
 });
 

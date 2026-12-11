@@ -233,7 +233,11 @@ export class DraftBook {
       writeFileSync(temp, JSON.stringify(this.data), { mode: 0o600 });
       renameSync(temp, this.file);
     } catch (error) {
-      rmSync(temp, { force: true });
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        /* the folder itself is gone or locked; the write error below is the one that matters */
+      }
       if (strict) throw error;
     }
   }
@@ -369,6 +373,11 @@ function mapped(box: Box): MappedFolder {
 
 function flagsOf(read: boolean, flagged: boolean): string[] {
   return [...(read ? ["\\Seen"] : []), ...(flagged ? ["\\Flagged"] : [])];
+}
+
+/** `target.push(...items)` without passing items as arguments, which throws past about 120,000 on V8. */
+function appendAll<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) target.push(item);
 }
 
 function key(path: string, id: number): string {
@@ -760,7 +769,6 @@ export class AppleMailProvider implements MailProvider {
       this.book.forget(input.draftId);
       return this.sent(original?.threadId ?? meta.threadId ?? "", was.subject, was.toRecipients);
     }
-    this.refuseAttachments(input.attachments);
     const original = input.replyToMessageId ? await this.originalMessage(account, input.replyToMessageId) : null;
     const subject = input.subject || (original ? reSubject(original.subject) : "");
     const body = this.bodyOf(input.body, input.htmlBody) + (original ? quoteOf(original) : "");
@@ -886,7 +894,7 @@ export class AppleMailProvider implements MailProvider {
         .filter((row) => evaluate(plan.q, row) !== false)
         .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.id - a.id));
       if (plan.post.length === 0 && !rows.some((row) => evaluate(plan.q, row) === null)) {
-        decided.push(...rows);
+        appendAll(decided, rows);
         continue;
       }
       pending.push({ plan, rows: rows.slice(0, HEADER_CAP) });
@@ -1029,7 +1037,7 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     const base = baseSubject(subject);
-    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since));
+    if (base) appendAll(refs, await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since));
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);
