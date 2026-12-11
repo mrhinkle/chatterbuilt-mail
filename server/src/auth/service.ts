@@ -677,7 +677,8 @@ export class MailAuth {
         error,
         nonce,
         other,
-        accounts: accounts.map((item) => ({ id: item.id, email: item.email, kind: item.kind })),
+        // Apple Mail rows live only in the Mac bridge's own store. This page cannot connect or disconnect them.
+        accounts: accounts.flatMap((item) => (item.kind === "applemail" ? [] : [{ id: item.id, email: item.email, kind: item.kind }])),
       }),
       csp: `script-src 'nonce-${nonce}'`,
     };

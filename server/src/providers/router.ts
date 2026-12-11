@@ -21,6 +21,8 @@ import { ACCOUNT_TYPE_UNAVAILABLE } from "./unavailable.js";
 export type RoutedKind = "gmail" | "imap" | "microsoft" | "fake";
 
 const GOOGLE_NOT_SET_UP = "Google sign-in is not set up.";
+/** A hosted deployment cannot reach Mail.app. Only the bridge on that Mac serves these accounts. */
+const APPLE_MAIL_ONLY_ON_MAC = "Apple Mail accounts are served by the bridge on your Mac, not by this server.";
 
 /**
  * Sends each call to the provider registered for that account's kind.
@@ -143,6 +145,7 @@ export class ProviderRouter implements MailProvider {
     if (found) return found;
     if (account.kind === "gmail") throw new ToolError("tool_error", GOOGLE_NOT_SET_UP);
     if (account.kind === "microsoft") throw new ToolError("tool_error", "Microsoft sign-in is not set up.");
+    if (account.kind === "applemail") throw new ToolError("tool_error", APPLE_MAIL_ONLY_ON_MAC);
     throw new ToolError("tool_error", ACCOUNT_TYPE_UNAVAILABLE);
   }
 }

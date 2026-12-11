@@ -14,7 +14,7 @@ import { MailAuth, wwwAuthenticate } from "../auth/service.js";
 import { AuthStore } from "../auth/store.js";
 import { isIanaZone, loadConfig, productionNeedsOwner, type Config, type Env } from "../config.js";
 import { Logger, stdoutSink } from "../log.js";
-import { createToolRegistry } from "../mcp/register.js";
+import { createToolRegistry, type ToolRegistry } from "../mcp/register.js";
 import { FakeProvider } from "../providers/fake.js";
 import { makeProvider } from "../providers/index.js";
 import type { ImapHooks } from "../providers/imap-hooks.js";
@@ -22,7 +22,7 @@ import type { MailProvider } from "../providers/types.js";
 import { ReadService } from "../reads/service.js";
 import { WriteService } from "../writes/service.js";
 import { migrate } from "../store/migrate.js";
-import { Repo } from "../store/repo.js";
+import { Repo, type RepoOptions } from "../store/repo.js";
 import { openSql, type Sql } from "../store/sql.js";
 import { systemClock, type Clock } from "../sync/clock.js";
 import { JobService } from "../sync/jobs.js";
@@ -39,6 +39,8 @@ export interface Runtime {
   logger: Logger;
   provider: MailProvider;
   store: Repo;
+  /** The MCP tools, for a transport other than HTTP (the Apple Mail bridge's stdio). */
+  registry: ToolRegistry;
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   close(): Promise<void>;
 }
@@ -65,6 +67,8 @@ export interface ServerOptions {
   discover?: DiscoverDeps;
   /** Test-only scrypt cost for new passphrase hashes. Production leaves this unset. */
   passphraseCost?: PassphraseCost;
+  /** Refreshes the account list from outside the database before each read of it (the Apple Mail bridge). */
+  beforeAccounts?: RepoOptions["beforeAccounts"];
 }
 
 async function handleMcp(
@@ -152,7 +156,7 @@ export async function buildRuntime(env: Env = process.env, options: ServerOption
   const ownsSql = !options.sql;
   const sql: Sql = options.sql ?? await openSql(config);
   await migrate(sql);
-  const store = new Repo(sql);
+  const store = new Repo(sql, options.beforeAccounts ? { beforeAccounts: options.beforeAccounts } : {});
   const authStore = new AuthStore(sql);
   productionNeedsOwner(config, (await authStore.ownerPassphraseHash()) !== null);
   if (config.ownerTimezoneDefaulted) {
@@ -198,6 +202,7 @@ export async function buildRuntime(env: Env = process.env, options: ServerOption
     logger,
     provider,
     store,
+    registry,
     handle: async (req, res) => {
       const path = requestPath(req);
       if (await auth.handle(req, res, path)) return;

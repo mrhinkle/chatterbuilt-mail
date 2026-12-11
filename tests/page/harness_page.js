@@ -65,7 +65,10 @@ const fake = (spec) => {
   ok('count shows 25 of ~60', (await pg.textContent('#countText')).trim() === '25 of ~60', await pg.textContent('#countText'));
   ok('Load older mail row at the end of the list', await pg.isVisible('[data-loadmore]'));
   ok('footer Load more visible', await pg.isVisible('#moreBtn'));
-  await pg.click('[data-loadmore]'); await pg.waitForTimeout(300); await waitIdle(pg);
+  // Click without scrolling: Playwright scrolls the button into view first, and that scroll can load the last page
+  // itself and remove the button, so a real click would wait 30s for a button that is gone.
+  const loadMore = (p) => p.evaluate(() => { const b = document.querySelector('[data-loadmore]'); if (b) b.click(); });
+  await loadMore(pg); await pg.waitForTimeout(300); await waitIdle(pg);
   a = await ids(pg);
   ok('second page appended (up to 50 shown)', a.length > 25 && a.length <= 60, a.length);
   ok('no duplicates', new Set(a).size === a.length);
@@ -85,7 +88,7 @@ const fake = (spec) => {
 
   // 2) a busy day: 40 threads today, 30 yesterday, 10 the day before (pages can't move by whole days)
   const pg2 = await open({ perDay: [40, 30, 10] }, { width: 1360, height: 900 });
-  for (let i = 0; i < 8 && (await pg2.isVisible('[data-loadmore]')); i++) { await pg2.click('[data-loadmore]'); await pg2.waitForTimeout(200); await waitIdle(pg2); }
+  for (let i = 0; i < 8 && (await pg2.isVisible('[data-loadmore]')); i++) { await loadMore(pg2); await pg2.waitForTimeout(200); await waitIdle(pg2); }
   a = await ids(pg2);
   ok('busy days: paging ends (no endless loop)', !(await pg2.isVisible('[data-loadmore]')));
   ok('busy days: no duplicates', new Set(a).size === a.length, a.length);

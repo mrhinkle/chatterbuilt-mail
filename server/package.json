@@ -13,7 +13,9 @@
     "test": "vitest run",
     "test:imap-live": "vitest run --config vitest.live.config.ts",
     "build": "tsc && node --input-type=module -e \"import { cpSync } from 'node:fs'; cpSync('migrations', 'dist/migrations', { recursive: true })\" && node scripts/build-app.mjs",
-    "dev": "tsx src/dev.ts"
+    "dev": "tsx src/dev.ts",
+    "applemail": "node dist/src/applemail/cli.js",
+    "applemail:demo": "tsx src/applemail/demo.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.3.14",

@@ -60,6 +60,15 @@ If they do:
 - Tell them this path keeps what Composio cannot: attachments on a reply, a same-account alias that stays in the thread, drafts that keep their threading headers, and Gmail filters (Settings → Filters, and a rule's Skip the inbox action). A different account is still a new email.
 - Do not also set `via: "composio"`. Do not declare `sync_now` on the artifact.
 
+## 1d. Apple Mail (only if they ask for it)
+
+Apple Mail comes through a bridge on their Mac (`docs/apple-mail.md`). It works only in the Claude desktop app on that Mac.
+
+- The copy needs a list of accounts: `gmail.via` is `"composio"` or `"chatterbuilt"`. If it is on Claude's own Gmail connector (`gmail: null`), set up Gmail through Composio (1b) or a server (1c) first, keeping the Gmail account they read now, and say why.
+- With the bridge installed and Claude Desktop restarted, call `list_accounts` on `host:chatterbuilt-apple-mail`. Use the ids it returns. Ask which to include; leave out an account that's already in the copy through Gmail.
+- Add each to `CONFIG.gmail.accounts` as `{ id, email, label, color, server: "host:chatterbuilt-apple-mail" }`, and declare that server with the hosted tool list (the capability table under step 5).
+- One read-only `search_threads` with `pageSize: 1` per account confirms it. Don't send, move, flag or save a draft as a test.
+
 ## 2. Collect the basics (AskUserQuestion, skip what memory answered)
 
 On a first install ask only for who they are and their voice (or offer to learn it from their sent mail), in one AskUserQuestion. Everything else below has a safe default or waits until they ask for that feature.
@@ -154,6 +163,7 @@ Declare capabilities from CONFIG, and only what's used:
 | `gmail` is not set | `Gmail` | `search_threads`, `get_thread`, `get_message`, `create_draft`, `reply`, `send_message`, `label_thread`, `unlabel_thread`, `list_labels`, `create_label`, `forward`, `list_drafts`, `get_draft`, `update_draft`, `delete_draft` |
 | `gmail.via` is `"composio"` | `Composio` (or `gmail.server`) | `COMPOSIO_MULTI_EXECUTE_TOOL`, `COMPOSIO_REMOTE_BASH_TOOL` (reads replies too large for Composio to send inline), `COMPOSIO_REMOTE_WORKBENCH` (uploads a file attached to a draft) |
 | `gmail.via` is `"chatterbuilt"` | `gmail.server`, or `Chatterbuilt Mail` when `server` is omitted | `search_threads`, `get_thread`, `get_message`, `create_draft`, `reply`, `send_message`, `label_thread`, `unlabel_thread`, `list_labels`, `create_label`, `forward`, `list_drafts`, `get_draft`, `update_draft`, `delete_draft`, `list_send_as`, `create_filter`, `list_filters`, `delete_filter` |
+| an account in `gmail.accounts` has its own `server` (Apple Mail: `host:chatterbuilt-apple-mail`) | that `server` | the same list as `"chatterbuilt"`, plus `list_accounts` |
 
 Through Composio the page also reads each account's send-as addresses and HTML signatures with `GMAIL_LIST_SEND_AS` (read-only, through `COMPOSIO_MULTI_EXECUTE_TOOL`, so nothing new to declare). It feeds the reply box's **From** menu and the signature preview and **Insert signature**. With the Gmail connector the signature comes from the user's newest signed sent message (`search_threads`, `get_thread`), and there's no From menu.
 | `tasks` is set | its `server` | its `tool` |

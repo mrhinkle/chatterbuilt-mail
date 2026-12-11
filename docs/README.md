@@ -9,6 +9,7 @@ Start with **[Install with a prompt](install.md)**: paste one prompt into Claude
 | [Install with a prompt](install.md) | Starter prompts for Claude (the full app) and ChatGPT (the triage workflow), and what works where |
 | [Getting started](getting-started.md) | Three setup paths: fork and memory, Google Drive or Microsoft storage, or the plugin |
 | [Composio](composio.md) | Reach every app through one connector instead of many |
+| [Apple Mail](apple-mail.md) | iCloud and the other accounts in Mail on your Mac, through a bridge Claude Desktop runs |
 | [Connectors and permissions](connectors.md) | Which connector does what, which were tested, context sources, Route actions, More context, any task app or CRM |
 | [Configuration](configuration.md) | Every `CONFIG` setting |
 | [Morning run](morning-run.md) | Reply drafts in Gmail before you start, as a scheduled task |

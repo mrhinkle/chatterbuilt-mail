@@ -206,6 +206,56 @@ const wrap = () => {
   ok('sweep: it leaves from the account the newsletter came to', su.length === 1 && su[0].account === 'gmail_work', JSON.stringify(su.map((t) => t.account)) + ' with ' + (await sp.textContent('#subject')) + ' open');
   await sc.close();
 
+  // A thread read that falls back to another account moves its row there, but only the row the read started from: if
+  // the list is reloaded while the read is out, the new row keeps the account the new list gave it.
+  // Here the personal inbox lists t3, which only the work mailbox can open, and the work inbox leaves it out.
+  const MOVE = () => {
+    const orig = window.claude.use;
+    window.claude.use = async (n) => {
+      const x = await orig(n); if (n !== 'mcp') return x;
+      return Object.assign({}, x, {
+        async callTool(s, t, i, o) {
+          const it = ((i || {}).tools || [])[0] || {};
+          if (window.__hold && it.tool_slug === 'GMAIL_FETCH_MESSAGE_BY_THREAD_ID' && it.account === 'gmail_work' && (it.arguments || {}).thread_id === 't3') await window.__hold;
+          const r = await x.callTool(s, t, i, o);
+          const d = it.tool_slug === 'GMAIL_FETCH_EMAILS' && r.payload && r.payload.data && r.payload.data.results[0].response.data;
+          if (d && it.account === 'gmail_work') d.messages = (d.messages || []).filter((m) => m.threadId !== 't3');
+          if (d && it.account === 'gmail_personal') {
+            const w = await x.callTool('Composio', 'COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'GMAIL_FETCH_EMAILS', arguments: { query: 'in:inbox', max_results: 25 }, account: 'gmail_work' }] });
+            const t3 = (w.payload.data.results[0].response.data.messages || []).find((m) => m.threadId === 't3');
+            if (t3) d.messages = [Object.assign({}, t3, { to: 'alex.rivera@mail.example' })].concat(d.messages || []);
+          }
+          return r;
+        }
+      });
+    };
+  };
+  const mc = await b.newContext({ viewport: { width: 1440, height: 900 } }); const mp = await mc.newPage(); mp.on('pageerror', (e) => errs.push('moved: ' + e.message));
+  await mp.addInitScript(fake); await mp.addInitScript(NO_CACHE); await mp.addInitScript(MOVE); await mp.goto('file://' + page); await mp.waitForTimeout(2500);
+  const t3reads = async () => (await mp.evaluate(() => window.__calls)).map((c) => ((c.input || {}).tools || [])[0] || {}).filter((x) => x.tool_slug === 'GMAIL_FETCH_MESSAGE_BY_THREAD_ID' && (x.arguments || {}).thread_id === 't3').map((x) => x.account);
+  const mclear = () => mp.evaluate(() => { window.__calls = []; });
+  const t3tag = () => mp.$eval('.thread[data-id="t3"] .pill.acct', (x) => x.textContent).catch(() => '');
+  ok('moved: the list shows t3 under Personal', (await t3tag()) === 'Personal', await t3tag());
+  await mclear(); await mp.click('.thread[data-id="t3"]'); await mp.waitForTimeout(1800);
+  ok('moved: the read tries Personal, then finds t3 in Rivera Labs', JSON.stringify(await t3reads()) === '["gmail_personal","gmail_work"]' && (await readText(mp)).includes('Northwind podcast'), JSON.stringify(await t3reads()));
+  await mp.click('.thread[data-id="t1"]'); await mp.waitForTimeout(1200);
+  await mclear(); await mp.click('.thread[data-id="t3"]'); await mp.waitForTimeout(1500);
+  ok('moved: the row followed the thread, so the next read asks Rivera Labs first', (await t3reads())[0] === 'gmail_work', JSON.stringify(await t3reads()));
+  // Reload, start the read again, and reload the list while the Rivera Labs read is held.
+  await mp.click('#refreshBtn'); await mp.waitForTimeout(1800); await mp.click('.thread[data-id="t1"]'); await mp.waitForTimeout(1200);
+  await mp.evaluate(() => { window.__hold = new Promise((res) => { window.__release = res; }); });
+  await mclear(); await mp.click('.thread[data-id="t3"]'); await mp.waitForTimeout(1000);
+  const held = await t3reads();
+  await mp.click('#refreshBtn'); await mp.waitForTimeout(1800);
+  await mp.evaluate(() => { window.__hold = null; window.__release(); }); await mp.waitForTimeout(1500);
+  const late = await t3reads();
+  await mp.click('.thread[data-id="t1"]'); await mp.waitForTimeout(1200);
+  await mclear(); await mp.click('.thread[data-id="t3"]'); await mp.waitForTimeout(1500);
+  // The held Rivera Labs read only reaches the fake once it is let go, so it is logged after the reload.
+  ok('moved: a read that finishes after the list reloads leaves the new row alone', JSON.stringify(held) === '["gmail_personal"]' && JSON.stringify(late) === '["gmail_personal","gmail_work"]' && (await t3reads())[0] === 'gmail_personal', JSON.stringify(held) + ', ' + JSON.stringify(late) + ', then ' + JSON.stringify(await t3reads()));
+  ok('moved: no page errors', !errs.some((e) => e.startsWith('moved: ')), errs.join(' | '));
+  await mc.close();
+
   await b.close();
   console.log(results.join('\n'));
   console.log(results.filter((x) => x.startsWith('PASS')).length + '/' + results.length + ' passed');

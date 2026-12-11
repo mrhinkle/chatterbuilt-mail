@@ -112,12 +112,14 @@ export function interpretParsed(
   raw: Buffer,
   labelIds: string[],
   internalDate: string,
+  /** Stands in for the size when a message has no Message-ID and the caller knows something more exact. */
+  identityKey?: string,
 ): Interpreted {
   const from = parsed.from?.text ?? "";
   const subject = parsed.subject ?? "";
   const date = parsed.date ? parsed.date.toISOString() : internalDate;
   const identityFrom = addressTexts(parsed.from).join(", ");
-  const fallback = fallbackIdentity(date, identityFrom, subject, raw.length);
+  const fallback = identityKey === undefined ? fallbackIdentity(date, identityFrom, subject, raw.length) : [date, identityFrom, subject, identityKey].join("\n");
   const own = parsed.messageId ?? "";
   const references = referencesText(parsed.references);
   const inReplyTo = headerText(parsed.inReplyTo);
