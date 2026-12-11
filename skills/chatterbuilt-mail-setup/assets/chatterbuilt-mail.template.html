@@ -1548,6 +1548,8 @@ body.drafts-mode #triageBtn { visibility: hidden; }
   // Which account a call belongs to: the one on screen, or in All inboxes the account of the row on screen, then
   // whoever owns the thread, message or draft. A list restored from this session's saved copy hasn't fetched anything
   // yet, so the owner map is empty, and the row is all there is.
+  // When a thread is only found in another account, the row follows it, so its actions go where the thread is.
+  const rowMoved = (id, A) => { const t = id && A && state.threads.find((x) => x.id === id); if (t) t.acct = A.id; };
   const rowAcct = (id) => { const t = id && state.threads.find((x) => x.id === id); const a = t && (t.acct || ((t.messages || [])[0] || {}).acct); return a ? acctById(a) : null; };
   function gxAcctFor(input) {
     if (!isAll()) return homeAcct();
@@ -1664,7 +1666,7 @@ body.drafts-mode #triageBtn { visibility: hidden; }
         if (!isNotFound(e)) throw e;
         for (const A of allAccts()) {
           if (A.id === first.id) continue;
-          try { const r = await gxOne(tool, input, opts, A); gxOwner["t:" + input.threadId] = A.id; return r; } catch { /* not there either; say what the first account said */ }
+          try { const r = await gxOne(tool, input, opts, A); gxOwner["t:" + input.threadId] = A.id; rowMoved(input.threadId, A); return r; } catch { /* not there either; say what the first account said */ }
         }
         throw e;
       }
@@ -1943,7 +1945,7 @@ body.drafts-mode #triageBtn { visibility: hidden; }
       try { return await hostedOne(tool, input, opts, first); }
       catch (e) {
         if (!isNotFound(e)) throw e;
-        for (const A of allAccts()) { if (!first || A.id === first.id) continue; try { const r = await hostedOne(tool, input, opts, A); gxOwner["t:" + input.threadId] = A.id; return r; } catch { /* not there either */ } }
+        for (const A of allAccts()) { if (!first || A.id === first.id) continue; try { const r = await hostedOne(tool, input, opts, A); gxOwner["t:" + input.threadId] = A.id; rowMoved(input.threadId, A); return r; } catch { /* not there either */ } }
         throw e;
       }
     }
@@ -4150,8 +4152,12 @@ body.drafts-mode #triageBtn { visibility: hidden; }
     }).join("");
   }
   function setInAll(id, on) {
-    if (!on && GX.accounts.filter((a) => !a.offline && !allOff.includes(a.id) && a.id !== id).length === 0) { toast("Keep at least one account on.", "", 3000); return false; }
-    allOff = on ? allOff.filter((x) => x !== id) : allOff.concat(id);
+    // Start from what the list really shows (which may be a fallback when every chosen account is unreachable here),
+    // so the chips, the guard and the saved choice agree. An unreachable account keeps its saved choice.
+    const shown = new Set(allAccts().map((a) => a.id));
+    if (on) shown.add(id); else shown.delete(id);
+    if (!GX.accounts.some((a) => !a.offline && shown.has(a.id))) { toast("Keep at least one account on.", "", 3000); return false; }
+    allOff = GX.accounts.filter((a) => (a.offline ? allOff.includes(a.id) : !shown.has(a.id))).map((a) => a.id);
     ls.set("cm.allOff", JSON.stringify(allOff));
     if (isAll()) { resetMailbox(); renderAcctChips(); loadThreads(false); }
     syncFilterUi();

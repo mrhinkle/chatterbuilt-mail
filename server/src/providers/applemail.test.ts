@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -563,14 +563,14 @@ describe("Apple Mail provider: review fixes", () => {
     expect(app.calls.filter((call) => call.op !== "accounts").every((call) => call.args.account === UUID)).toBe(true);
   });
 
-  it("finds every reply on a long thread, not just the newest fifty", async () => {
+  it("finds every reply on a long thread, past any fixed limit", async () => {
     const { app } = await ready();
-    for (let i = 0; i < 60; i += 1) {
+    for (let i = 0; i < 2_100; i += 1) {
       app.add("iCloud", "INBOX", mail({
         From: "Dana Ruiz <dana@acme.example>",
         To: "mark@icloud.example",
         Subject: "Re: Sponsorship for the spring summit",
-        Date: new Date(Date.UTC(2026, 11, 4, 0, i)).toUTCString(),
+        Date: new Date(Date.UTC(2026, 11, 4, 0, 0, i)).toUTCString(),
         "Message-ID": `<r${i}@acme.example>`,
         "In-Reply-To": "<A1@acme.example>",
         References: "<A1@acme.example>",
@@ -582,7 +582,10 @@ describe("Apple Mail provider: review fixes", () => {
     expect(app.box("iCloud", "INBOX").messages.filter((m) => /Sponsorship/.test(m.raw) && !m.read)).toHaveLength(0);
     const subjectCall = app.calls.find((call) => call.op === "findSubject");
     expect(subjectCall?.args.since).toBe("2026-11-29T14:00:00.000Z");
-    expect((await fresh.getThread(ACCT, THREAD))?.messages).toHaveLength(63);
+    expect((await fresh.getThread(ACCT, THREAD))?.messages).toHaveLength(2_103);
+    // Headers are read in runs of 300, so no single osascript run carries them all.
+    const runs = app.calls.filter((call) => call.op === "peek").map((call) => (call.args.refs as Array<{ ids: number[] }>).reduce((n, ref) => n + ref.ids.length, 0));
+    expect(Math.max(...runs)).toBeLessThanOrEqual(300);
   });
 
   it("opens a thread that is only in Trash, and leaves deleted copies out of a live thread", async () => {
@@ -759,5 +762,77 @@ describe("Apple Mail provider: ids per account", () => {
     expect((await provider.getThread(ACCT, a.replace(/\.[0-9a-f]{12}$/, "")))?.id).toBe(a);
     // Another account's id doesn't open here.
     expect(await provider.getThread(ACCT, b)).toBeNull();
+  });
+});
+
+describe("Apple Mail provider: third review", () => {
+  it("keeps a comma inside a name as one recipient, on a reply too", async () => {
+    expect(recipientLines(["Ruiz, Dana <dana@acme.example>", "\"Park, Lee\" <lee@venue.example>, sam@x.example"])).toBe("dana@acme.example\tRuiz, Dana\nlee@venue.example\tPark, Lee\nsam@x.example");
+    const { app, provider } = await ready();
+    app.add("iCloud", "INBOX", mail({ From: "Dana <dana@acme.example>", "Reply-To": "\"Ruiz, Dana\" <dana@acme.example>", To: "mark@icloud.example", Subject: "Comma", Date: "Sat, 05 Dec 2026 09:00:00 +0000", "Message-ID": "<comma@acme.example>" }, "Hi."));
+    await provider.reply(ACCT, { messageId: msgId("<comma@acme.example>"), body: "Thanks", replyAll: false, cc: [], bcc: [] });
+    expect(recipientLines(app.composed.at(-1)?.to ?? [])).toBe("dana@acme.example\tRuiz, Dana");
+  });
+
+  it("archives a Gmail account in Mail to All Mail even when it has a label called Archive", async () => {
+    const uuid = "72385597-477F-491F-B712-829A112E3332";
+    const app = new FakeMailApp([{
+      uuid, name: "Van Versus Dog", emails: ["vanversusdog@gmail.example"], enabled: true,
+      boxes: [
+        { path: "INBOX", role: "INBOX", messages: [] },
+        { path: "Archive", role: null, messages: [] },
+        { path: "[Gmail]/All Mail", role: null, messages: [] },
+        { path: "[Gmail]/Trash", role: "TRASH", messages: [] },
+      ],
+    }]);
+    app.add("Van Versus Dog", "INBOX", WEEKLY);
+    app.add("Van Versus Dog", "[Gmail]/All Mail", WEEKLY);
+    const provider = new AppleMailProvider({ runner: app, now: () => NOW });
+    await provider.refreshAccounts();
+    const acct = appleMailAccountId(uuid);
+    await provider.unlabelThread(acct, imapThreadId(acct, "", "", "<w1@weekly.example>", ""), ["INBOX"]);
+    expect(app.calls.some((call) => call.op === "trash")).toBe(false);
+    expect(app.calls.find((call) => call.op === "move")?.args.dest).toBe("[Gmail]/All Mail");
+    expect((await provider.listLabels(acct)).some((label) => label.name === "Archive")).toBe(true);
+  });
+
+  it("refuses files sent along with a saved draft", async () => {
+    const { app, provider } = await ready();
+    const draft = await provider.createDraft(ACCT, { to: ["a@b.example"], cc: [], bcc: [], subject: "Hi", body: "One" });
+    await expect(provider.sendMessage(ACCT, { draftId: draft.id, to: [], cc: [], bcc: [], subject: "", body: "", attachments: [{ filename: "a.pdf", mimeType: "application/pdf", content: "JVBERi0=" }] })).rejects.toThrow("Attachments aren't available");
+    expect(app.composed.filter((c) => c.mode === "send")).toHaveLength(0);
+  });
+
+  it("writes the draft book whole, with nothing left behind", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cbm-book-"));
+    try {
+      const file = join(dir, "drafts.json");
+      const book = new DraftBook(file);
+      book.point("d1", "d2", "d1");
+      book.setMeta("d2", { threadId: "t1" });
+      expect(JSON.parse(readFileSync(file, "utf8")).alias).toEqual({ d1: "d2" });
+      expect(readdirSync(dir)).toEqual(["drafts.json"]);
+      expect(new DraftBook(file).resolve("d1")).toBe("d2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Apple Mail bridge: accounts change", () => {
+  it("drops an account that was disabled in Mail", async () => {
+    const { app } = world();
+    let clock = 0;
+    const dataDir = mkdtempSync(join(tmpdir(), "cbm-bridge-"));
+    const bridge = await openAppleMailBridge({ runner: app, dataDir, logSink: () => {}, now: () => clock });
+    try {
+      expect(((await bridge.runtime.registry.call("list_accounts", {})) as { accounts: unknown[] }).accounts).toHaveLength(1);
+      (app.data[0] as FakeAccount).enabled = false;
+      clock += 61_000;
+      expect(((await bridge.runtime.registry.call("list_accounts", {})) as { accounts: unknown[] }).accounts).toHaveLength(0);
+    } finally {
+      await bridge.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { ToolError, notFound } from "../errors.js";
 import { offsetOf } from "../paging.js";
 import { emailOf, fwdSubject, reSubject, replyAudience, stripHtml } from "./addresses.js";
@@ -38,10 +39,10 @@ const TEXT_BODY_CAP = 40;
 /** Newest candidates per mailbox searched for a filename. Each one costs a full source read. */
 const FILENAME_CAP = 100;
 /**
- * Messages per mailbox considered when a thread is rebuilt from its subject. With the root's date known, only mail
- * received since then is a candidate, so the bound is only a backstop. Without it, the newest 200 are read.
+ * When a thread is rebuilt from its subject and the root's date is known, every message with that subject received
+ * since then is a candidate, read in runs of HEADER_CAP, so no reply is missed. Without the root (it was deleted),
+ * the subject alone could match thousands of unrelated messages, so only the newest 200 per mailbox are read.
  */
-const THREAD_MATCH = 2_000;
 const THREAD_MATCH_UNDATED = 200;
 /** Replies can carry a slightly earlier date than the root when clocks differ. */
 const THREAD_SKEW_MS = 2 * 86_400_000;
@@ -226,9 +227,13 @@ export class DraftBook {
   /** `strict` for an alias the page will rely on after a restart. Elsewhere only a note is lost, and the draft is fine. */
   private save(strict = false): void {
     if (!this.file) return;
+    // Write a private copy, then swap it in, so a failed write never leaves a half-written file behind.
+    const temp = `${this.file}.${randomBytes(6).toString("hex")}.tmp`;
     try {
-      writeFileSync(this.file, JSON.stringify(this.data), { mode: 0o600 });
+      writeFileSync(temp, JSON.stringify(this.data), { mode: 0o600 });
+      renameSync(temp, this.file);
     } catch (error) {
+      rmSync(temp, { force: true });
       if (strict) throw error;
     }
   }
@@ -718,8 +723,8 @@ export class AppleMailProvider implements MailProvider {
     if (!("draftId" in saved) || saved.draftId === null) throw new ToolError("tool_error", NOT_CONFIRMED);
     const fresh = draftKey(saved.draftId);
     try {
+      // One commit: every id that led to the old draft, the page's own included, now leads to the new one.
       this.book.point(current.resolved, fresh, draftId);
-      if (draftId !== current.resolved) this.book.point(draftId, fresh, draftId);
     } catch {
       // Without the alias the page's id would stop working after a restart. Keep the original and drop the new copy.
       const drafts = (await this.layout(account)).boxes.find((item) => item.role === "DRAFT");
@@ -741,6 +746,7 @@ export class AppleMailProvider implements MailProvider {
 
   async sendMessage(accountId: string, input: OutgoingDraft): Promise<SentResult> {
     const account = this.account(accountId);
+    this.refuseAttachments(input.attachments);
     if (input.draftId) {
       const current = await this.loadDraft(account, input.draftId);
       if (!current) throw notFound();
@@ -816,6 +822,13 @@ export class AppleMailProvider implements MailProvider {
       .filter((row) => row.role !== null || !HIDDEN.test(row.path))
       .map((row) => ({ path: row.path, display: row.role === "INBOX" ? "INBOX" : row.path, role: row.role, count: row.count }));
     let gmailStyle = false;
+    // Gmail through Mail has `[Gmail]/All Mail`. That is its archive even when the user also has a label called Archive,
+    // because on Gmail deleting a copy trashes the whole message, so the archive must be All Mail.
+    const allMail = boxes.find((box) => !box.role && /^\[(gmail|google mail)\]\/all mail$/i.test(box.path));
+    if (allMail && !boxes.some((box) => box.role === "ARCHIVE")) {
+      allMail.role = "ARCHIVE";
+      gmailStyle = true;
+    }
     if (!boxes.some((box) => box.role === "ARCHIVE")) {
       for (const name of ARCHIVE_NAMES) {
         const hit = boxes.find((box) => !box.role && (box.path.split("/").pop() ?? "").toLowerCase() === name);
@@ -1016,7 +1029,7 @@ export class AppleMailProvider implements MailProvider {
       }
     }
     const base = baseSubject(subject);
-    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, since ? THREAD_MATCH : THREAD_MATCH_UNDATED, since));
+    if (base) refs.push(...await this.runner.findBySubject(account.uuid, paths, base, since ? Number.MAX_SAFE_INTEGER : THREAD_MATCH_UNDATED, since));
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];
     const peeks = await this.peekMany(account, unique, 0);

@@ -65,7 +65,12 @@ export async function openAppleMailBridge(options: BridgeOptions): Promise<Bridg
   const sync = async (): Promise<void> => {
     try {
       await provider.refreshAccounts();
-      for (const [index, account] of provider.listAccounts().entries()) await store.upsertAccount(account, index);
+      const current = provider.listAccounts();
+      for (const [index, account] of current.entries()) await store.upsertAccount(account, index);
+      // An account disabled or removed in Mail leaves the list too. A failed read above keeps the list as it was.
+      for (const stored of await listStored()) {
+        if (!current.some((account) => account.id === stored.id)) await store.disconnectAccount(stored.id);
+      }
       checkedAt = now();
     } catch (error) {
       checkedAt = now() - ACCOUNTS_TTL_MS + ACCOUNTS_RETRY_MS;

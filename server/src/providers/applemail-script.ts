@@ -495,11 +495,30 @@ export function parseMailbox(value: string): { address: string; name: string } {
 /** An empty group such as `undisclosed-recipients:;` names no one, so it is left out rather than refused. */
 const EMPTY_GROUP = /^[^<>@"]*:\s*;$/;
 
+/**
+ * A piece with no @ is part of the next one's name, as in `Ruiz, Dana <dana@x>` (a name a mail parser gives back
+ * without its quotes). It is joined back on, so that is one person named "Ruiz, Dana".
+ */
+function rejoinNames(parts: string[]): string[] {
+  const out: string[] = [];
+  let carry = "";
+  for (const part of parts) {
+    if (EMPTY_GROUP.test(part)) continue;
+    if (!part.includes("@")) {
+      carry = carry ? `${carry}, ${part}` : part;
+      continue;
+    }
+    out.push(carry ? `${carry}, ${part}` : part);
+    carry = "";
+  }
+  if (carry) out.push(carry);
+  return out;
+}
+
 /** One recipient per line: the bare address, then a tab and the display name when there is one. */
 export function recipientLines(values: string[]): string {
   return values
-    .flatMap(splitAddresses)
-    .filter((value) => !EMPTY_GROUP.test(value))
+    .flatMap((value) => rejoinNames(splitAddresses(value)))
     .map(parseMailbox)
     .map(({ address, name }) => (name ? `${address}\t${name}` : address))
     .join("\n");
