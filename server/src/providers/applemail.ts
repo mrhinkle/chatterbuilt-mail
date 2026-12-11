@@ -635,8 +635,14 @@ export class AppleMailProvider implements MailProvider {
     const plain = (ids: string[]) => ids.filter((id) => !["UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT"].includes(id) && !/^CATEGORY_/i.test(id));
     const read = add.includes("UNREAD") ? false : remove.includes("UNREAD") ? true : undefined;
     const flagged = add.includes("STARRED") ? true : remove.includes("STARRED") ? false : undefined;
+    // Folders to add are looked up first and created only once the change is known to be allowed.
     const addBoxes: Box[] = [];
-    for (const id of plain(add)) addBoxes.push(await this.boxForLabel(account, id, true));
+    const toCreate: string[] = [];
+    for (const id of plain(add)) {
+      const box = await this.boxForLabel(account, id, false).catch(() => null);
+      if (box) addBoxes.push(box);
+      else toCreate.push(id);
+    }
     const removeBoxes: Box[] = [];
     for (const id of plain(remove)) {
       const box = await this.boxForLabel(account, id, false).catch(() => null);
@@ -654,11 +660,12 @@ export class AppleMailProvider implements MailProvider {
       const needsAllMail = [...byMessage.values()].some((group) => {
         if (group.every((copy) => copy.box.role === "SENT" || copy.box.role === "DRAFT")) return false;
         const removed = group.filter((copy) => removeBoxes.some((box) => box.path === copy.box.path));
-        const targets = addBoxes.filter((box) => !group.some((copy) => copy.box.path === box.path));
-        return removed.some((copy, index) => index > 0 || targets.length === 0);
+        const targets = addBoxes.filter((box) => !group.some((copy) => copy.box.path === box.path)).length + toCreate.length;
+        return removed.some((copy, index) => index > 0 || targets === 0);
       });
       if (needsAllMail) throw new ToolError("tool_error", GMAIL_NO_ALL_MAIL);
     }
+    for (const id of toCreate) addBoxes.push(await this.boxForLabel(account, id, true));
 
     if (read !== undefined || flagged !== undefined) {
       for (const [path, ids] of this.groupIds(copies)) {
@@ -951,13 +958,14 @@ export class AppleMailProvider implements MailProvider {
     }
     if (byFilename.length === 0) return decided;
     const sources = await this.readSources(account, byFilename.flatMap((item) => item.rows.map((row) => ({ path: item.plan.box.path, id: row.id }))), true);
-    const text2 = new Map(sources.map((item) => [key(item.path, item.id), (item.source ?? "").toLowerCase()]));
+    const text2 = new Map(sources.map((item) => [key(item.path, item.id), item.source === null ? null : item.source.toLowerCase()]));
     for (const item of byFilename) {
-      let rows = item.rows;
+      // A message whose source couldn't be read (too big) proves nothing either way, so it is left out.
+      let rows = item.rows.filter((row) => typeof text2.get(key(row.path, row.id)) === "string");
       for (const filter of item.plan.post) {
         if (filter.kind !== "filename") continue;
         const pattern = new RegExp(`(file)?name\\*?=\\s*"?[^"\\r\\n;]*${filter.value.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i");
-        rows = rows.filter((row) => pattern.test(text2.get(key(row.path, row.id)) ?? "") !== filter.neg);
+        rows = rows.filter((row) => pattern.test(text2.get(key(row.path, row.id)) as string) !== filter.neg);
       }
       decided.push(...rows);
     }
@@ -1088,12 +1096,13 @@ export class AppleMailProvider implements MailProvider {
     }
     const base = baseSubject(subject);
     if (base) {
-      // Mail matches any subject that contains the base ("Hi" finds "This week"), so keep only the same thread
-      // subject before reading headers. A candidate without a subject is kept, and the thread id check decides.
-      const same = (value: string) => baseSubject(value).replace(/\s+/g, " ").toLowerCase();
-      const want = same(base);
+      // Mail matches the base anywhere, even inside a word ("Hi" finds "This week"). Keep candidates that hold it as
+      // a whole phrase, so a reply whose subject grew ("Re: Project (updated)") still has its headers read, and the
+      // thread id check below decides. A candidate without a subject is kept too.
+      const norm = (value: string) => value.replace(/\s+/g, " ").toLowerCase();
+      const phrase = new RegExp(`(?<![\\p{L}\\p{N}])${norm(base).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u");
       const found = await this.runner.findBySubject(account.uuid, paths, base, ALL_CANDIDATES, since);
-      appendAll(refs, found.filter((item) => item.subject === undefined || same(item.subject) === want).map((item) => ({ path: item.path, id: item.id })));
+      appendAll(refs, found.filter((item) => item.subject === undefined || phrase.test(norm(item.subject))).map((item) => ({ path: item.path, id: item.id })));
     }
     if (refs.length === 0) return [];
     const unique = [...new Map(refs.map((ref) => [key(ref.path, ref.id), ref])).values()];

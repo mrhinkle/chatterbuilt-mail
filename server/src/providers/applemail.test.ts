@@ -1003,6 +1003,43 @@ describe("Apple Mail provider: fifth review", () => {
   });
 });
 
+describe("Apple Mail provider: sixth review", () => {
+  it("refuses a Gmail change that needs All Mail before creating the new folder", async () => {
+    const uuid = "84439D71-0000-4000-8000-000000000002";
+    const app = new FakeMailApp([{ uuid, name: "All Things AI", emails: ["mark@workspace.example"], enabled: true, boxes: [
+      { path: "INBOX", role: "INBOX", messages: [] },
+      { path: "Work", role: null, messages: [] },
+      { path: "[Gmail]/Trash", role: "TRASH", messages: [] },
+    ] }]);
+    app.add("All Things AI", "INBOX", WEEKLY);
+    app.add("All Things AI", "Work", WEEKLY);
+    const provider = new AppleMailProvider({ runner: app, now: () => NOW });
+    await provider.refreshAccounts();
+    const acct = appleMailAccountId(uuid);
+    await expect(provider.modifyThread(acct, imapThreadId(acct, "", "", "<w1@weekly.example>", ""), ["New"], ["INBOX", "Work"])).rejects.toThrow("All Mail");
+    expect(app.calls.some((call) => ["mkdir", "move", "copy", "trash", "flags"].includes(call.op))).toBe(false);
+    expect((await provider.listLabels(acct)).some((label) => label.name === "New")).toBe(false);
+  });
+
+  it("leaves a message out of a negative filename search when its source couldn't be read", async () => {
+    const { app } = await ready();
+    const runner = Object.create(app) as FakeMailApp;
+    runner.source = async () => { throw new ToolError("tool_error", MAIL_ANSWER_TOO_BIG); };
+    const provider = new AppleMailProvider({ runner, drafts: new DraftBook(), now: () => NOW });
+    await provider.refreshAccounts();
+    expect((await provider.searchPage(ACCT, "-filename:pdf", 25, undefined, "summary")).hits).toHaveLength(0);
+  });
+
+  it("keeps a reply whose subject grew, when nothing was listed first", async () => {
+    const { app, provider } = await ready();
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Project", Date: "Fri, 04 Dec 2026 09:00:00 +0000", "Message-ID": "<p1@x.example>" }, "Plan attached."));
+    app.add("iCloud", "INBOX", mail({ From: "Ana <ana@x.example>", To: "mark@icloud.example", Subject: "Re: Project (updated)", Date: "Fri, 04 Dec 2026 11:00:00 +0000", "Message-ID": "<p2@x.example>", "In-Reply-To": "<p1@x.example>", References: "<p1@x.example>" }, "New dates."));
+    app.add("iCloud", "INBOX", mail({ From: "News <n@x.example>", To: "mark@icloud.example", Subject: "Projector sale", Date: "Fri, 04 Dec 2026 12:00:00 +0000", "Message-ID": "<n1@x.example>" }, "x"));
+    const thread = await provider.getThread(ACCT, scopedId(ACCT, imapThreadId(ACCT, "", "", "<p1@x.example>", "")));
+    expect(thread?.messages.map((m) => m.subject)).toEqual(["Project", "Re: Project (updated)"]);
+  });
+});
+
 describe("Apple Mail bridge: accounts change", () => {
   it("answers before Mail does, so Claude Desktop sees it while macOS is still asking", async () => {
     const { app } = world();
